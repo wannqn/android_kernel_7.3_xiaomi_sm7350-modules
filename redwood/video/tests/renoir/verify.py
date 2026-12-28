@@ -172,9 +172,22 @@ def mainfn(args):
         (t/'h.c').write_text(s+main)
         run([os.environ.get('HOSTCC','cc'),'-std=gnu11','-I',A/'include/uapi',t/'h.c','-o',t/'h'])
         result['host_transport']=run([t/'h'],text=True).strip()
+        smem='msm_smem.c'
+        vfw='vidc_612.c'
+        src='\n'.join(decl(smem,label) for label in ('static int msm_smem_buffer_vmid(', 'static const char *msm_smem_heap_for_vmid(', 'static struct dma_buf *msm_smem_heap_alloc(', 'int msm_smem_memory_prefetch(', 'int msm_smem_memory_drain('))
+        src+='\n'+decl(vfw,'struct vidc_fw {')+';\n'
+        src+=re.search(r'^#define VIDC_PAS_ID.+$',(D/'vidc_612.h').read_text(),re.M)[0]+'\n'
+        src+='\n'.join(decl(vfw,label) for label in ('static bool msm_vidc_valid_mdt(', 'void *vidc_fw_load(', 'void vidc_fw_unload('))
+        (t/'services.c').write_text((Path(__file__).with_name('services.inc').read_text()).replace('/* PRODUCTION */',src))
+        run([os.environ.get('HOSTCC','cc'),'-std=gnu11',t/'services.c','-o',t/'services'])
+        result['host_services']=run([t/'services'],text=True).strip()
     if args.object:
         d=args.object.read_bytes();assert d[:6]==b'\x7fELF\x02\x01' and int.from_bytes(d[18:20],'little')==183
         assert b'Encoder complexity\x00' in d and b'qcom,shima-vidc\x00' in d
+        imports={line.split()[-1] for line in run(['llvm-nm','-u',args.object],text=True).splitlines() if line.strip()}
+        stock={'mem_buf_dma_buf_copy_vmperm','qcom_secure_system_heap_drain','qcom_mdt_get_size','qcom_mdt_load','pm_stay_awake','pm_relax','qcom_scm_pas_auth_and_reset','qcom_scm_pas_shutdown'}
+        assert stock <= imports, stock-imports
+        result['checked_service_imports']=sorted(stock)
         result.update(aarch64_object_bytes=len(d),aarch64_object_sha256=sha(args.object))
     print(json.dumps(result,indent=2))
 p=argparse.ArgumentParser();p.add_argument('--object',type=Path);mainfn(p.parse_args())

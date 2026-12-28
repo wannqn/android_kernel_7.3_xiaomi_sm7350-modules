@@ -14,3 +14,14 @@ From the port root in WSL, with a prepared kernel:
     python3 modules/redwood/video/tests/renoir/verify.py --object "$VENDOR_OUT/video/msm-vidc.o"
 
 The test compares actual arm32/arm64 UAPI fixture bytes, executes production crop/complexity policy and HFI packetizer on a recording transport, and checks the aggregate ELF. It does not load a module, emulate firmware or validate playback/capture. Final module linking, symbol CRCs and packaging belong to the shared integrated build.
+
+The runtime service pass restores three stock contracts absent in the donor:
+imported buffers are classified from mem-buf VM permissions, and a secure
+context bank must have a matching usable VMID grant before attachment. Cache
+maintenance asks the actual DMA-BUF for non-secure buffers, not its exporter
+name. The secure pool request uses real VMIDs, allocates and releases the
+selected heaps for prefetch, and calls their drain service. Venus validates the
+ELF32 MDT and carveout size before loading, brackets MDT and PAS9 authentication
+with the platform PM API, and retains the existing unload-cookie interface.
+The service fixture exercises these calls with host doubles; neither protected
+playback, wakeup-source activation on hardware nor real firmware boot is proven.

@@ -6,10 +6,41 @@
 #include <linux/dma-heap.h>
 #include <linux/qcom_dma_heap.h>
 #include <linux/dma-buf.h>
+#include <linux/mem-buf.h>
+#include <soc/qcom/secure_buffer.h>
 #include "vidc_612.h"
 #include "msm_vidc.h"
 #include "msm_vidc_debug.h"
 #include "msm_vidc_resources.h"
+
+static int msm_smem_buffer_vmid(struct dma_buf *dbuf, int vmid, bool *secure)
+{
+	int *vmids, *perms, nr_entries;
+	int i, ret;
+
+	ret = mem_buf_dma_buf_copy_vmperm(dbuf, &vmids, &perms, &nr_entries);
+	if (ret)
+		return ret;
+
+	if (nr_entries <= 0 || !vmids || !perms) {
+		ret = -EACCES;
+		goto free;
+	}
+	*secure = nr_entries != 1 || vmids[0] != VMID_HLOS;
+	if (vmid >= 0) {
+		ret = -EACCES;
+		for (i = 0; i < nr_entries; i++) {
+			if (vmids[i] == vmid && perms[i] & (PERM_READ | PERM_WRITE)) {
+				ret = 0;
+				break;
+			}
+		}
+	}
+free:
+	kfree(perms);
+	kfree(vmids);
+	return ret;
+}
 
 static int msm_dma_get_device_address(struct dma_buf *dbuf, unsigned long align,
 	dma_addr_t *iova, unsigned long *buffer_size,
@@ -21,6 +52,8 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, unsigned long align,
 	struct dma_buf_attachment *attach;
 	struct sg_table *table = NULL;
 	struct context_bank_info *cb = NULL;
+	u32 vmid;
+	bool secure;
 
 	if (!dbuf || !iova || !buffer_size || !mapping_info) {
 		s_vpr_e(sid, "%s: invalid params: %pK, %pK, %pK, %pK\n",
@@ -37,6 +70,17 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, unsigned long align,
 				 __func__);
 			rc = -EIO;
 			goto mem_map_failed;
+		}
+
+		if (cb->is_secure) {
+			rc = of_property_read_u32(cb->dev->of_node, "qcom,iommu-vmid", &vmid);
+			if (rc)
+				return rc;
+			if (vmid > INT_MAX)
+				return -EINVAL;
+			rc = msm_smem_buffer_vmid(dbuf, vmid, &secure);
+			if (rc || !secure)
+				return rc ?: -EACCES;
 		}
 
 		/* Check if the dmabuf size matches expected size */
@@ -159,27 +203,6 @@ static int msm_dma_put_device_address(u32 flags,
 	return rc;
 }
 
-/*
- * 6.12's DMA-BUF heaps have no get_flags, so every buffer read as uncached
- * and non-secure: the CPU cache was never cleaned before the video core
- * read a bitstream the codec had just written, and decoded frames came out
- * as blocks of garbage. Work the qcom heap flags out from the heap the
- * buffer came from.
- */
-static int vidc_dma_buf_flags(struct dma_buf *dbuf, unsigned long *flags)
-{
-	int rc = dma_buf_get_flags(dbuf, flags);
-
-	if (rc || *flags || !dbuf->exp_name)
-		return rc;
-	if (!strcmp(dbuf->exp_name, "qcom,system") ||
-	    !strcmp(dbuf->exp_name, "system"))
-		*flags = QCOM_DMA_HEAP_FLAG_CACHED;
-	else if (!strncmp(dbuf->exp_name, "qcom,secure-", 12))
-		*flags = QCOM_DMA_HEAP_FLAG_SECURE;
-	return 0;
-}
-
 struct dma_buf *msm_smem_get_dma_buf(int fd, u32 sid)
 {
 	struct dma_buf *dma_buf;
@@ -213,7 +236,7 @@ int msm_smem_map_dma_buf(struct msm_vidc_inst *inst, struct msm_smem *smem)
 	unsigned long buffer_size = 0;
 	unsigned long align = SZ_4K;
 	struct dma_buf *dbuf;
-	unsigned long heap_flags = 0;
+	bool secure;
 	u32 b_type = HAL_BUFFER_INPUT | HAL_BUFFER_OUTPUT | HAL_BUFFER_OUTPUT2;
 
 	if (!inst || !smem) {
@@ -236,23 +259,24 @@ int msm_smem_map_dma_buf(struct msm_vidc_inst *inst, struct msm_smem *smem)
 
 	smem->dma_buf = dbuf;
 
-	rc = vidc_dma_buf_flags(dbuf, &heap_flags);
-	if (rc) {
-		s_vpr_e(inst->sid, "Failed to get dma buf flags: %d\n", rc);
+	rc = msm_smem_buffer_vmid(dbuf, -1, &secure);
+	if (rc)
 		goto fail_map_dma_buf;
-	}
-	if (heap_flags & QCOM_DMA_HEAP_FLAG_CACHED)
-		smem->flags |= SMEM_CACHED;
-
-	if (heap_flags & QCOM_DMA_HEAP_FLAG_SECURE)
+	if (secure)
 		smem->flags |= SMEM_SECURE;
+	else
+		smem->flags &= ~SMEM_SECURE;
 
 	if ((smem->buffer_type & b_type) &&
-		!!(smem->flags & SMEM_SECURE) ^ !!(inst->flags & VIDC_SECURE)) {
+	    secure != !!(inst->flags & VIDC_SECURE)) {
 		s_vpr_e(inst->sid, "Failed to map %s buffer with %s session\n",
 			smem->flags & SMEM_SECURE ? "secure" : "non-secure",
 			inst->flags & VIDC_SECURE ? "secure" : "non-secure");
 		rc = -EINVAL;
+		goto fail_map_dma_buf;
+	}
+	if (smem->offset > smem->size) {
+		rc = -ERANGE;
 		goto fail_map_dma_buf;
 	}
 	buffer_size = smem->size;
@@ -266,7 +290,7 @@ int msm_smem_map_dma_buf(struct msm_vidc_inst *inst, struct msm_smem *smem)
 		goto fail_map_dma_buf;
 	}
 	temp = (u32)iova;
-	if ((dma_addr_t)temp != iova) {
+	if ((dma_addr_t)temp != iova || smem->offset > U32_MAX - temp) {
 		s_vpr_e(inst->sid, "iova(%pa) truncated to %#x", &iova, temp);
 		rc = -EINVAL;
 		goto fail_iova_truncation;
@@ -281,6 +305,7 @@ fail_iova_truncation:
 	msm_dma_put_device_address(smem->flags, &smem->mapping_info,
 			smem->buffer_type, inst->sid);
 fail_map_dma_buf:
+	smem->dma_buf = NULL;
 	msm_smem_put_dma_buf(dbuf, inst->sid);
 exit:
 	return rc;
@@ -324,39 +349,70 @@ exit:
 	return rc;
 }
 
-/*
- * The secure heap a buffer type comes from. It must match the VMID of the
- * secure context bank the buffer is mapped into (venus_sec_bitstream takes
- * input, scratch and persist), or the video core faults on the first access
- * in secure mode and TZ resets the phone.
- */
-static const char *secure_heap_for_buffer_type(
+static int msm_smem_secure_vmid(
 	u32 session_type, enum hal_buffer buffer_type)
 {
 	switch (buffer_type) {
 	case HAL_BUFFER_INPUT:
-		return session_type == MSM_VIDC_ENCODER ?
-			"qcom,secure-pixel" : "qcom,secure-bitstream";
+		if (session_type == MSM_VIDC_ENCODER)
+			return VMID_CP_PIXEL;
+		else
+			return VMID_CP_BITSTREAM;
 	case HAL_BUFFER_OUTPUT:
 	case HAL_BUFFER_OUTPUT2:
-		return session_type == MSM_VIDC_ENCODER ?
-			"qcom,secure-bitstream" : "qcom,secure-pixel";
+		if (session_type == MSM_VIDC_ENCODER)
+			return VMID_CP_BITSTREAM;
+		else
+			return VMID_CP_PIXEL;
 	case HAL_BUFFER_INTERNAL_SCRATCH:
-		return "qcom,secure-bitstream";
+		return VMID_CP_BITSTREAM;
 	case HAL_BUFFER_INTERNAL_SCRATCH_1:
-		return "qcom,secure-non-pixel";
+		return VMID_CP_NON_PIXEL;
 	case HAL_BUFFER_INTERNAL_SCRATCH_2:
-		return "qcom,secure-pixel";
+		return VMID_CP_PIXEL;
 	case HAL_BUFFER_INTERNAL_PERSIST:
-		return session_type == MSM_VIDC_ENCODER ?
-			"qcom,secure-non-pixel" : "qcom,secure-bitstream";
+		if (session_type == MSM_VIDC_ENCODER)
+			return VMID_CP_NON_PIXEL;
+		else
+			return VMID_CP_BITSTREAM;
 	case HAL_BUFFER_INTERNAL_PERSIST_1:
-		return "qcom,secure-non-pixel";
+		return VMID_CP_NON_PIXEL;
 	default:
-		WARN(1, "No matching secure heap for buffer type : %x\n",
+		WARN(1, "No matching secure flag for buffer type : %x\n",
 				buffer_type);
+		return -EINVAL;
+	}
+}
+
+static const char *msm_smem_heap_for_vmid(int vmid)
+{
+	switch (vmid) {
+	case VMID_CP_PIXEL:
+		return "qcom,secure-pixel";
+	case VMID_CP_NON_PIXEL:
+		return "qcom,secure-non-pixel";
+	case VMID_CP_BITSTREAM:
+		return "qcom,secure-bitstream";
+	default:
 		return NULL;
 	}
+}
+
+static struct dma_buf *msm_smem_heap_alloc(const char *name, size_t size)
+{
+	struct dma_heap *heap;
+	struct dma_buf *buf;
+
+	if (!name)
+		return ERR_PTR(-EINVAL);
+
+	heap = dma_heap_find(name);
+	if (IS_ERR_OR_NULL(heap))
+		return ERR_PTR(heap ? PTR_ERR(heap) : -ENODEV);
+
+	buf = dma_heap_buffer_alloc(heap, size, O_RDWR | O_CLOEXEC, 0);
+	dma_heap_put(heap);
+	return buf;
 }
 
 static int alloc_dma_mem(size_t size, u32 align, u32 flags,
@@ -384,8 +440,8 @@ static int alloc_dma_mem(size_t size, u32 align, u32 flags,
 			s_vpr_h(sid, "Allocating from ADSP heap\n");
 			heap_name = "qcom,adsp";
 		} else {
-			heap_name = flags & SMEM_CACHED ?
-				"qcom,system" : "qcom,system-uncached";
+			heap_name = flags & SMEM_UNCACHED ?
+				"qcom,system-uncached" : "qcom,system";
 		}
 	} else {
 		s_vpr_h(sid,
@@ -397,8 +453,8 @@ static int alloc_dma_mem(size_t size, u32 align, u32 flags,
 	if ((flags & SMEM_SECURE) ||
 		(buffer_type == HAL_BUFFER_INTERNAL_PERSIST &&
 		 session_type == MSM_VIDC_ENCODER)) {
-		heap_name = secure_heap_for_buffer_type(session_type,
-							buffer_type);
+		heap_name = msm_smem_heap_for_vmid(
+			msm_smem_secure_vmid(session_type, buffer_type));
 		if (!heap_name) {
 			rc = -EINVAL;
 			goto fail_shared_mem_alloc;
@@ -550,27 +606,17 @@ int msm_smem_free(struct msm_smem *smem, u32 sid)
 	return rc;
 };
 
-int msm_smem_cache_operations(struct dma_buf *dbuf,
+int msm_smem_cache_operations(struct msm_smem *smem,
 	enum smem_cache_ops cache_op, unsigned long offset,
 	unsigned long size, u32 sid)
 {
 	int rc = 0;
-	unsigned long flags = 0;
+	struct dma_buf *dbuf = smem ? smem->dma_buf : NULL;
 
-	if (!dbuf) {
-		s_vpr_e(sid, "%s: invalid params\n", __func__);
+	if (!dbuf || offset > dbuf->size || size > dbuf->size - offset)
 		return -EINVAL;
-	}
-
-	/* Return if buffer doesn't support caching */
-	rc = vidc_dma_buf_flags(dbuf, &flags);
-	if (rc) {
-		s_vpr_e(sid, "%s: dma_buf_get_flags failed, err %d\n",
-			__func__, rc);
-		return rc;
-	} else if (!(flags & QCOM_DMA_HEAP_FLAG_CACHED)) {
-		return rc;
-	}
+	if (!size || (smem->flags & SMEM_SECURE))
+		return 0;
 
 	switch (cache_op) {
 	case SMEM_CACHE_CLEAN:
@@ -639,30 +685,51 @@ struct context_bank_info *msm_smem_get_context_bank(u32 session_type,
 	return match;
 }
 
-/*
- * Secure buffer prefetch came with 5.4's ION; 6.12's secure DMA-BUF heaps
- * allocate on demand and have nothing to prefetch.
- */
 int msm_smem_memory_prefetch(struct msm_vidc_inst *inst)
 {
-	if (!inst) {
-		d_vpr_e("%s: invalid parameters\n", __func__);
-		return -EINVAL;
-	}
+	struct dma_buf *buffers[MEMORY_REGIONS_MAX];
+	unsigned int count = 0;
+	int ret = 0;
 
-	return 0;
+	if (!inst || inst->regions.num_regions > ARRAY_SIZE(buffers))
+		return -EINVAL;
+
+	for (count = 0; count < inst->regions.num_regions; count++) {
+		const char *heap = msm_smem_heap_for_vmid(inst->regions.region[count].vmid);
+
+		buffers[count] = msm_smem_heap_alloc(heap, inst->regions.region[count].size);
+		if (IS_ERR(buffers[count])) {
+			ret = PTR_ERR(buffers[count]);
+			break;
+		}
+	}
+	/* Returning the buffers primes the secure heap's page pools. */
+	while (count)
+		dma_buf_put(buffers[--count]);
+	return ret;
 }
 
-/*
- * Secure buffer drain came with 5.4's ION; 6.12's secure DMA-BUF heaps
- * allocate on demand and have nothing to drain.
- */
 int msm_smem_memory_drain(struct msm_vidc_inst *inst)
 {
-	if (!inst) {
-		d_vpr_e("%s: invalid parameters\n", __func__);
-		return -EINVAL;
-	}
+	unsigned int i;
+	int ret;
 
+	if (!inst || inst->regions.num_regions > MEMORY_REGIONS_MAX)
+		return -EINVAL;
+
+	for (i = 0; i < inst->regions.num_regions; i++) {
+		const char *name = msm_smem_heap_for_vmid(inst->regions.region[i].vmid);
+		struct dma_heap *heap;
+
+		if (!name)
+			return -EINVAL;
+		heap = dma_heap_find(name);
+		if (IS_ERR_OR_NULL(heap))
+			return heap ? PTR_ERR(heap) : -ENODEV;
+		ret = qcom_secure_system_heap_drain(heap, inst->regions.region[i].size);
+		dma_heap_put(heap);
+		if (ret)
+			return ret;
+	}
 	return 0;
 }

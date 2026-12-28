@@ -3,7 +3,7 @@
  * Copyright (c) 2012-2021, The Linux Foundation. All rights reserved.
  */
 
-#include <linux/qcom_dma_heap.h>
+#include <soc/qcom/secure_buffer.h>
 #include "vidc_612.h"
 #include "msm_vidc_common.h"
 #include "vidc_hfi_api.h"
@@ -6841,7 +6841,7 @@ int msm_comm_qbuf_cache_operations(struct msm_vidc_inst *inst,
 		}
 
 		if (!skip) {
-			rc = msm_smem_cache_operations(mbuf->smem[i].dma_buf,
+			rc = msm_smem_cache_operations(&mbuf->smem[i],
 					cache_op, offset, size, inst->sid);
 			if (rc)
 				print_vidc_buffer(VIDC_ERR,
@@ -6903,7 +6903,7 @@ int msm_comm_dqbuf_cache_operations(struct msm_vidc_inst *inst,
 		}
 
 		if (!skip) {
-			rc = msm_smem_cache_operations(mbuf->smem[i].dma_buf,
+			rc = msm_smem_cache_operations(&mbuf->smem[i],
 					cache_op, offset, size, inst->sid);
 			if (rc)
 				print_vidc_buffer(VIDC_ERR,
@@ -7927,13 +7927,13 @@ static int msm_comm_memory_regions_prepare(struct msm_vidc_inst *inst)
 
 	for (i = 0; i < res->prefetch_non_pix_buf_count; i++) {
 		inst->regions.region[i].size = res->prefetch_non_pix_buf_size;
-		inst->regions.region[i].vmid = QCOM_DMA_HEAP_FLAG_CP_NON_PIXEL;
+		inst->regions.region[i].vmid = VMID_CP_NON_PIXEL;
 	}
 
 	for (i = res->prefetch_non_pix_buf_count;
 		i < inst->regions.num_regions; i++) {
 		inst->regions.region[i].size = res->prefetch_pix_buf_size;
-		inst->regions.region[i].vmid = QCOM_DMA_HEAP_FLAG_CP_PIXEL;
+		inst->regions.region[i].vmid = VMID_CP_PIXEL;
 	}
 
 	return 0;
