@@ -15,11 +15,37 @@ ASOC_CODECS_BOLERO_PATH = ASOC_CODECS_PATH + "/bolero"
 
 audio_modules = create_module_registry([":audio_headers"])
 # ------------------------------------ AUDIO MODULE DEFINITIONS ---------------------------------
+audio_modules.register(
+    name = "mius_iio",
+    path = ASOC_PATH + "/iio",
+    config_option = "CONFIG_MIUS_IIO",
+    srcs = [
+        "us_prox.c",
+        "kefifo_buf.c",
+    ],
+)
+
 # >>>> DSP MODULES <<<<
+audio_modules.register(
+    name = "mmhardware_sysfs_dlkm",
+    path = DSP_PATH,
+    config_option = "CONFIG_MMHARDWARE_DETECTION",
+    srcs = ["mmhardware_sysfs.c"],
+)
+
 audio_modules.register(
     name = "q6_dlkm",
     path = DSP_PATH,
     conditional_srcs = {
+        "CONFIG_ELUS_PROXIMITY": [
+            "apr_elliptic.c",
+            "elliptic/elliptic.c",
+            "elliptic/elliptic_sysfs.c",
+            "elliptic/elliptic_mixer_controls.c",
+            "elliptic/io_modules/msm/elliptic_data_msm_io.c",
+            "elliptic/io_modules/userspace/elliptic_data_userspace_io.c",
+            "elliptic/io_modules/userspace/elliptic_data_userspace_ctrl.c",
+        ],
         "CONFIG_SND_SOC_MSM_QDSP6V2_INTF": [
             "msm-audio-event-notify.c",
             "q6_init.c",
@@ -36,6 +62,7 @@ audio_modules.register(
             "q6lsm.c",
             "adsp_err.c",
             "msm_audio_ion.c",
+            "model_loader.c",
         ],
         "CONFIG_SND_SOC_MSM_QDSP6V2_VM": [
             "msm-audio-event-notify.c",
@@ -292,7 +319,7 @@ audio_modules.register(
     path = ASOC_CODECS_PATH,
     config_option = "CONFIG_SND_SOC_WCD_MBHC",
     srcs = ["wcd-mbhc-v2.c"],
-    deps = [":%b_swr_dlkm"],
+    deps = [":%b_swr_dlkm", ":%b_tx_macro_dlkm"],
     conditional_srcs = {
         "CONFIG_SND_SOC_WCD_MBHC_ADC": [
             "wcd-mbhc-adc.c"
@@ -539,6 +566,7 @@ audio_modules.register(
             ":%b_wcd_core_dlkm",
             ":%b_swr_dlkm",
             ":%b_wcd938x_slave_dlkm",
+            ":%b_mmhardware_sysfs_dlkm",
            ],
 )
 audio_modules.register(

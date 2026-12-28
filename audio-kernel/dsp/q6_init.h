@@ -5,6 +5,10 @@
 
 #ifndef __Q6_INIT_H__
 #define __Q6_INIT_H__
+#ifdef CONFIG_ELUS_PROXIMITY
+int elliptic_driver_init(void);
+void elliptic_driver_exit(void);
+#endif
 int adsp_err_init(void);
 int adm_init(void);
 int afe_init(void);

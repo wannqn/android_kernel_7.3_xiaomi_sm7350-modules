@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Same named driver as ianchb's lahaina_perf_tfa98xx_dlkm (not tfa9874).
+ccflags-y += -I$(src)/inc -I$(RENOIR_AUDIO)/include -I$(RENOIR_AUDIO)/include/uapi
+ccflags-y += -DCONFIG_TARGET_PRODUCT_RENOIR -DTFA_NON_DSP_SOLUTION
+obj-m += tfa98xx_dlkm.o
+tfa98xx_dlkm-y := src/tfa98xx.o src/tfa_container.o src/tfa_dsp.o src/tfa_init.o

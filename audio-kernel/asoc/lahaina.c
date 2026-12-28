@@ -45,12 +45,6 @@
 #include "msm_dailink.h"
 #include "msm_common.h"
 
-SND_SOC_DAILINK_DEFS(pri_tdm_rx_0_spkr,
-	DAILINK_COMP_ARRAY(COMP_CPU("msm-dai-q6-tdm.36864")),
-	DAILINK_COMP_ARRAY(COMP_CODEC("msm-stub-codec.1", "msm-stub-rx"),
-			   COMP_CODEC("aw88261-l", "aw88261-aif"),
-			   COMP_CODEC("aw88261-r", "aw88261-aif")),
-	DAILINK_COMP_ARRAY(COMP_PLATFORM("msm-pcm-routing")));
 #include <trace/hooks/sound.h>
 
 #define DRV_NAME "lahaina-asoc-snd"
@@ -939,7 +933,7 @@ static int dmic_0_1_gpio_cnt;
 static int dmic_2_3_gpio_cnt;
 static int dmic_4_5_gpio_cnt;
 
-static void *def_wcd_mbhc_cal(void);
+static void *def_wcd_mbhc_cal(struct device *dev);
 
 static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime*);
 static int msm_int_wsa_init(struct snd_soc_pcm_runtime*);
@@ -4880,9 +4874,6 @@ static int lahaina_tdm_snd_hw_params(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	}
 
-	/* redwood: the aw88261 amps run a 2-slot, 32-bit TDM frame */
-	if (slots == TDM_MAX_SLOTS)
-		slots = 2;
 
 	/* RX or TX */
 	path_dir = cpu_dai->id % MAX_PATH;
@@ -5859,13 +5850,13 @@ static struct snd_info_entry *msm_snd_info_create_subdir(struct module *mod,
 	return entry;
 }
 
-static void *def_wcd_mbhc_cal(void)
+static void *def_wcd_mbhc_cal(struct device *dev)
 {
 	void *wcd_mbhc_cal;
 	struct wcd_mbhc_btn_detect_cfg *btn_cfg;
 	u16 *btn_high;
 
-	wcd_mbhc_cal = kzalloc(WCD_MBHC_CAL_SIZE(WCD_MBHC_DEF_BUTTONS,
+	wcd_mbhc_cal = devm_kzalloc(dev, WCD_MBHC_CAL_SIZE(WCD_MBHC_DEF_BUTTONS,
 				WCD9XXX_MBHC_DEF_RLOADS), GFP_KERNEL);
 	if (!wcd_mbhc_cal)
 		return NULL;
@@ -6440,6 +6431,34 @@ static struct snd_soc_dai_link msm_common_misc_fe_dai_links[] = {
 	},
 };
 
+static struct snd_soc_dai_link msm_common_ultrasound_dai_links[] = {
+	{/* hw:x,44 */
+	 /* hw:x,43 : no wsa */
+		.name = "CDC_DMA Hostless_USRX",
+		.stream_name = "CDC_DMA Hostless_USRX",
+		.dynamic = 1,
+		.playback_only = 1,
+		.trigger = {SND_SOC_DPCM_TRIGGER_POST,
+			SND_SOC_DPCM_TRIGGER_POST},
+
+		.ignore_suspend = 1,
+		.ignore_pmdown_time = 1,
+		SND_SOC_DAILINK_REG(ultrasound_rx_hostless),
+	},
+	{/* hw:x,45 */
+	 /* hw:x,44 : no wsa */
+		.name = "CDC_DMA Hostless_USTX",
+		.stream_name = "CDC_DMA Hostless_USTX",
+		.dynamic = 1,
+		.capture_only = 1,
+		.trigger = {SND_SOC_DPCM_TRIGGER_POST,
+			SND_SOC_DPCM_TRIGGER_POST},
+
+		.ignore_suspend = 1,
+		SND_SOC_DAILINK_REG(ultrasound_tx_hostless),
+	},
+};
+
 static struct snd_soc_dai_link msm_common_be_dai_links[] = {
 	/* Backend AFE DAI Links */
 	{
@@ -6565,7 +6584,7 @@ static struct snd_soc_dai_link msm_common_be_dai_links[] = {
 		.ops = &lahaina_tdm_be_ops,
 		.ignore_suspend = 1,
 		.ignore_pmdown_time = 1,
-		SND_SOC_DAILINK_REG(pri_tdm_rx_0_spkr),
+		SND_SOC_DAILINK_REG(pri_tdm_rx_0),
 	},
 	{
 		.capture_only = 1,
@@ -6801,6 +6820,11 @@ static struct snd_soc_dai_link ext_disp_be_dai_link[] = {
 		.ignore_suspend = 1,
 		SND_SOC_DAILINK_REG(display_port1),
 	},
+};
+
+static struct snd_soc_dai_link_component tert_mi2s_tfa_codecs[] = {
+	COMP_CODEC("tfa98xx.1-0034", "tfa98xx-aif-1-34"),
+	COMP_CODEC("tfa98xx.1-0035", "tfa98xx-aif-1-35"),
 };
 
 static struct snd_soc_dai_link msm_mi2s_be_dai_links[] = {
@@ -7308,6 +7332,7 @@ static struct snd_soc_dai_link msm_lahaina_dai_links[
 			ARRAY_SIZE(msm_common_dai_links) +
 			ARRAY_SIZE(msm_bolero_fe_dai_links) +
 			ARRAY_SIZE(msm_common_misc_fe_dai_links) +
+			ARRAY_SIZE(msm_common_ultrasound_dai_links) +
 			ARRAY_SIZE(msm_common_be_dai_links) +
 			ARRAY_SIZE(msm_mi2s_be_dai_links) +
 #ifndef CONFIG_AUXPCM_DISABLE
@@ -7561,7 +7586,67 @@ static const struct of_device_id lahaina_asoc_machine_of_match[]  = {
 
 static int msm_snd_card_late_probe(struct snd_soc_card *card)
 {
+	struct snd_soc_component *component = NULL;
+	const char *be_dl_name = LPASS_BE_RX_CDC_DMA_RX_0;
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_soc_dai_link *dai_link;
+	struct msm_asoc_mach_data *pdata;
+	int ret = 0;
+	void *mbhc_calibration;
+	bool is_wcd937x = false;
+
+	pdata = snd_soc_card_get_drvdata(card);
+	if (!pdata)
+		return -EINVAL;
+
+	if (pdata->wcd_disabled)
+		return 0;
+
+	rtd = NULL;
+	for_each_card_prelinks(card, ret, dai_link) {
+		if (!strcmp(dai_link->name, be_dl_name)) {
+			rtd = snd_soc_get_pcm_runtime(card, dai_link);
+			break;
+		}
+	}
+	ret = 0;
+	if (!rtd) {
+		dev_err(card->dev,
+			"%s: snd_soc_get_pcm_runtime for %s failed!\n",
+			__func__, be_dl_name);
+		return -EINVAL;
+	}
+
+	component = snd_soc_rtdcom_lookup(rtd, WCD938X_DRV_NAME);
+	if (!component) {
+		component = snd_soc_rtdcom_lookup(rtd, WCD937X_DRV_NAME);
+		if (!component) {
+			pr_err("%s component is NULL\n", __func__);
+			return -EINVAL;
+		} else {
+			is_wcd937x = true;
+		}
+	}
+
+	mbhc_calibration = def_wcd_mbhc_cal(card->dev);
+	if (!mbhc_calibration)
+		return -ENOMEM;
+	wcd_mbhc_cfg.calibration = mbhc_calibration;
+	if (!is_wcd937x)
+		ret = wcd938x_mbhc_hs_detect(component, &wcd_mbhc_cfg);
+	else
+		ret = wcd937x_mbhc_hs_detect(component, &wcd_mbhc_cfg);
+	if (ret) {
+		dev_err(component->dev, "%s: mbhc hs detect failed, err:%d\n",
+			__func__, ret);
+		goto err_hs_detect;
+	}
 	return 0;
+
+err_hs_detect:
+	wcd_mbhc_cfg.calibration = NULL;
+	devm_kfree(card->dev, mbhc_calibration);
+	return ret;
 }
 
 static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev, int wsa_max_devs)
@@ -7617,6 +7702,9 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev, int w
 		       msm_common_misc_fe_dai_links,
 		       sizeof(msm_common_misc_fe_dai_links));
 		total_links += ARRAY_SIZE(msm_common_misc_fe_dai_links);
+		memcpy(msm_lahaina_dai_links + total_links,
+		       msm_common_ultrasound_dai_links, sizeof(msm_common_ultrasound_dai_links));
+		total_links += ARRAY_SIZE(msm_common_ultrasound_dai_links);
 
 		memcpy(msm_lahaina_dai_links + total_links,
 		       msm_common_be_dai_links,
@@ -7652,6 +7740,21 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev, int w
 				memcpy(msm_lahaina_dai_links + total_links,
 					msm_mi2s_be_dai_links,
 					sizeof(msm_mi2s_be_dai_links));
+				if (of_property_match_string(dev->of_node,
+				    "asoc-codec-names", "tfa98xx.1-0034") >= 0 &&
+				    of_property_match_string(dev->of_node,
+				    "asoc-codec-names", "tfa98xx.1-0035") >= 0) {
+					for (size_t i = 0; i < ARRAY_SIZE(msm_mi2s_be_dai_links); i++) {
+						struct snd_soc_dai_link *link =
+							&msm_lahaina_dai_links[total_links + i];
+
+						if (link->id != MSM_BACKEND_DAI_TERTIARY_MI2S_RX)
+							continue;
+						link->codecs = tert_mi2s_tfa_codecs;
+						link->num_codecs = ARRAY_SIZE(tert_mi2s_tfa_codecs);
+						break;
+					}
+				}
 				total_links +=
 					ARRAY_SIZE(msm_mi2s_be_dai_links);
 			}
@@ -7824,8 +7927,6 @@ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
 	struct snd_info_entry *entry;
 	struct snd_card *card = NULL;
 	struct msm_asoc_mach_data *pdata;
-	void *mbhc_calibration = NULL;
-	bool is_wcd937x = false;
 
 	pdata = snd_soc_card_get_drvdata(rtd->card);
 	if(!pdata)
@@ -7913,7 +8014,6 @@ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
 			return -EINVAL;
 		}
 		pr_err("%s is_wcd937x  is true \n",__func__);
-		is_wcd937x = true;
 	} else {
 		pr_debug("%s wcd938x is true \n",__func__);
 	}
@@ -7994,31 +8094,7 @@ done:
 	msm_common_dai_link_init(rtd);
 	pr_err("%s : codec_reg_done = true \n",__func__);
 
-	mbhc_calibration = def_wcd_mbhc_cal();
-	if (!mbhc_calibration)
-		return -ENOMEM;
-	wcd_mbhc_cfg.calibration = mbhc_calibration;
-	if (!is_wcd937x) {
-		pr_debug("%s wcd938x_mbhc_hs_detect  ",__func__);
-		ret = wcd938x_mbhc_hs_detect(component, &wcd_mbhc_cfg);
-	}
-	else {
-		pr_debug("%s wcd937x_mbhc_hs_detect  ",__func__);
-		ret = wcd937x_mbhc_hs_detect(component, &wcd_mbhc_cfg);
-	}
-	if (ret) {
-		dev_err(component->dev, "%s: mbhc hs detect failed, err:%d\n",
-				__func__, ret);
-		goto err_hs_detect;
-	}
 	return 0;
-
-err_hs_detect:
-	kfree(mbhc_calibration);
-	return ret;
-
-	msm_common_dai_link_init(rtd);
-        return 0;
 }
 
 static void msm_i2s_auxpcm_init(struct platform_device *pdev)

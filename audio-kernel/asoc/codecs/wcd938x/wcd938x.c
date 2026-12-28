@@ -6,6 +6,9 @@
  */
 
 #include <linux/module.h>
+#ifdef CONFIG_MMHARDWARE_DETECTION
+#include <linux/mmhardware_sysfs.h>
+#endif
 #include <linux/slab.h>
 #include <linux/platform_device.h>
 #include <linux/device.h>
@@ -4503,6 +4506,9 @@ static int wcd938x_bind(struct device *dev)
 		goto err_irq;
 	}
 	wcd938x->dev_up = true;
+#ifdef CONFIG_MMHARDWARE_DETECTION
+	register_kobj_under_mmsysfs(MM_HW_CODEC, MM_HARDWARE_SYSFS_CODEC_FOLDER);
+#endif
 
 	return ret;
 err_irq:

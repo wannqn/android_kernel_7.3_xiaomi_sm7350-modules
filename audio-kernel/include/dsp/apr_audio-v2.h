@@ -2195,6 +2195,7 @@ struct afe_rtac_user_data_get_v3 {
 	struct param_hdr_v3 param_hdr;
 } __packed;
 
+#define AFE_PORT_SEND_DATA_CMD 0x00011111
 #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EF
 struct afe_port_cmd_set_param_v2 {
 	/* APR Header */
