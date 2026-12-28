@@ -399,6 +399,7 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 	}
 
 	brightness = bd->props.brightness;
+	sysfs_notify(&bd->dev.kobj, NULL, "brightness");
 
 	if ((bd->props.power != FB_BLANK_UNBLANK) ||
 			(bd->props.state & BL_CORE_FBBLANK) ||
@@ -476,6 +477,14 @@ static int sde_backlight_cooling_cb(struct notifier_block *nb,
 	c_conn = bl_get_data(bd);
 	SDE_DEBUG("bl: thermal max brightness cap:%lu\n", val);
 	c_conn->thermal_max_brightness = val;
+	if (IS_ENABLED(CONFIG_DRM_RENOIR_PANEL_NOTIFY) &&
+	    c_conn->connector_type == DRM_MODE_CONNECTOR_DSI) {
+		struct dsi_display *display = c_conn->display;
+
+		if (display && display->panel)
+			WRITE_ONCE(display->panel->hbm_thermal_limited,
+				   val < display->panel->bl_config.brightness_max_level);
+	}
 
 	sde_backlight_device_update_status(bd);
 	return 0;

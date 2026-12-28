@@ -847,6 +847,182 @@ static int dsi_panel_update_backlight(struct dsi_panel *panel,
 	return rc;
 }
 
+/* panel_lock serializes HBM commands with backlight, FOD and power changes. */
+static int dsi_panel_set_hbm_locked(struct dsi_panel *panel, bool enable)
+{
+	enum dsi_cmd_set_type type = enable ? DSI_CMD_SET_MI_HBM_ON :
+		DSI_CMD_SET_MI_HBM_OFF;
+	int rc;
+
+	lockdep_assert_held(&panel->panel_lock);
+	if (panel->hbm_enabled == enable)
+		return 0;
+	if (!panel->cur_mode || !panel->cur_mode->priv_info ||
+	    !panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_HBM_ON].count ||
+	    !panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_HBM_OFF].count)
+		return -EOPNOTSUPP;
+
+	rc = dsi_panel_tx_cmd_set(panel, type, false);
+	if (!rc) {
+		panel->hbm_enabled = enable;
+		if (!enable) {
+			panel->hdr_hbm_active = false;
+			cancel_delayed_work(&panel->hdr_hbm_work);
+		}
+	}
+	return rc;
+}
+
+static bool dsi_panel_hdr_brightness(struct dsi_panel *panel, u32 level)
+{
+	return !READ_ONCE(panel->hbm_thermal_limited) &&
+		level >= DIV_ROUND_UP(panel->bl_config.bl_max_level * 4, 5);
+}
+
+static int dsi_panel_stop_hbm_locked(struct dsi_panel *panel)
+{
+	int rc = dsi_panel_set_hbm_locked(panel, false);
+
+	if (!rc)
+		rc = dsi_panel_set_backlight(panel, panel->mi_bl_level);
+	return rc;
+}
+
+static void dsi_panel_hdr_hbm_timeout(struct work_struct *work)
+{
+	struct dsi_panel *panel = container_of(to_delayed_work(work),
+		struct dsi_panel, hdr_hbm_work);
+	unsigned long now = jiffies;
+	int rc = 0;
+
+	mutex_lock(&panel->panel_lock);
+	if (panel->mi_removing || !panel->panel_initialized || !panel->hdr_hbm_active)
+		goto unlock;
+	if (time_before(now, panel->hdr_hbm_expires)) {
+		mod_delayed_work(system_wq, &panel->hdr_hbm_work,
+			panel->hdr_hbm_expires - now);
+		goto unlock;
+	}
+	if (time_after_eq(now, panel->hdr_hbm_deadline))
+		panel->hdr_hbm_cooldown = now + 600 * HZ;
+	rc = dsi_panel_stop_hbm_locked(panel);
+	if (rc)
+		mod_delayed_work(system_wq, &panel->hdr_hbm_work, HZ);
+unlock:
+	mutex_unlock(&panel->panel_lock);
+	if (rc)
+		DSI_ERR("failed to stop HDR HBM: %d\n", rc);
+}
+
+static int dsi_panel_request_hbm(struct dsi_panel *panel, bool enable, bool hdr)
+{
+	unsigned long now = jiffies;
+	unsigned long delay;
+	int rc = 0;
+
+	mutex_lock(&panel->panel_lock);
+	if (!panel->cur_mode || !panel->cur_mode->priv_info ||
+	    !panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_HBM_ON].count ||
+	    !panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_HBM_OFF].count) {
+		rc = -EOPNOTSUPP;
+		goto unlock;
+	}
+	if (panel->mi_removing || !panel->panel_initialized || !panel->mi_bl_ready ||
+	    panel->power_mode != SDE_MODE_DPMS_ON || panel->mi_doze_requested) {
+		rc = -EBUSY;
+		goto unlock;
+	}
+	if (!enable) {
+		if (!hdr || panel->hdr_hbm_active)
+			rc = dsi_panel_stop_hbm_locked(panel);
+		goto unlock;
+	}
+	if (READ_ONCE(panel->hbm_thermal_limited) ||
+	    !panel->mi_bl_level ||
+	    (hdr && !dsi_panel_hdr_brightness(panel, panel->mi_bl_level))) {
+		rc = -EAGAIN;
+		goto unlock;
+	}
+	if (hdr && panel->hdr_hbm_active &&
+	    time_after_eq(now, panel->hdr_hbm_deadline)) {
+		panel->hdr_hbm_cooldown = now + 600 * HZ;
+		rc = dsi_panel_stop_hbm_locked(panel);
+		goto unlock;
+	}
+	if (hdr && panel->hdr_hbm_cooldown &&
+	    time_before(now, panel->hdr_hbm_cooldown)) {
+		rc = -EAGAIN;
+		goto unlock;
+	}
+	/* A periodic HDR request must not take ownership of manual HBM. */
+	if (hdr && panel->hbm_enabled && !panel->hdr_hbm_active)
+		goto unlock;
+	rc = dsi_panel_set_hbm_locked(panel, true);
+	if (rc)
+		goto unlock;
+	if (!hdr) {
+		panel->hdr_hbm_active = false;
+		cancel_delayed_work(&panel->hdr_hbm_work);
+		goto unlock;
+	}
+	if (!panel->hdr_hbm_active) {
+		panel->hdr_hbm_active = true;
+		panel->hdr_hbm_deadline = now + 1800 * HZ;
+	}
+	delay = min(panel->hdr_hbm_deadline - now, 5UL * HZ);
+	panel->hdr_hbm_expires = now + delay;
+	mod_delayed_work(system_wq, &panel->hdr_hbm_work, delay);
+unlock:
+	mutex_unlock(&panel->panel_lock);
+	return rc;
+}
+
+/*
+ * All five K9 panel variants provide two command-mode timings, each with
+ * its own doze HBM/LBM payload. Use only the selected mode and require the
+ * pair. Other panels continue through the normal QCOM LP commands.
+ */
+static bool renoir_has_cmd(struct dsi_panel *panel, enum dsi_cmd_set_type t)
+{
+	return IS_ENABLED(CONFIG_DRM_RENOIR_PANEL_NOTIFY) && panel->cur_mode &&
+		panel->cur_mode->priv_info && panel->cur_mode->priv_info->cmd_sets[t].count;
+}
+
+static int renoir_panel_doze(struct dsi_panel *panel, bool on,
+			     enum dsi_cmd_set_type fallback)
+{
+	enum dsi_cmd_set_type cmd = fallback;
+	unsigned int next;
+	int rc;
+
+	lockdep_assert_held(&panel->panel_lock);
+	if (!renoir_has_cmd(panel, DSI_CMD_SET_MI_DOZE_HBM) ||
+	    !renoir_has_cmd(panel, DSI_CMD_SET_MI_DOZE_LBM))
+		return dsi_panel_tx_cmd_set(panel, fallback, false);
+
+	panel->mi_doze_requested = on;
+	if (!panel->mi_bl_ready)
+		return 0;
+	next = on ? (panel->mi_bl_level > 100 ? 2 : 1) : 0;
+	if (next == panel->mi_doze)
+		return 0;
+	if (next) {
+		rc = dsi_panel_set_hbm_locked(panel, false);
+		if (rc)
+			return rc;
+		cmd = next == 2 ? DSI_CMD_SET_MI_DOZE_HBM : DSI_CMD_SET_MI_DOZE_LBM;
+	} else if (panel->mi_aod_nolp) {
+		cmd = panel->mi_doze == 2 ? DSI_CMD_SET_MI_DOZE_HBM_NOLP : DSI_CMD_SET_MI_DOZE_LBM_NOLP;
+		if (!renoir_has_cmd(panel, cmd))
+			return -EOPNOTSUPP;
+	}
+
+	rc = dsi_panel_tx_cmd_set(panel, cmd, false);
+	if (!rc)
+		panel->mi_doze = next;
+	return rc;
+}
+
 static int dsi_panel_update_pwm_backlight(struct dsi_panel *panel,
 	u32 bl_lvl)
 {
@@ -890,10 +1066,21 @@ static int dsi_panel_update_pwm_backlight(struct dsi_panel *panel,
 int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 {
 	int rc = 0;
+	u32 requested = bl_lvl;
 	struct dsi_backlight_config *bl = &panel->bl_config;
 
 	if (panel->host_config.ext_bridge_mode)
 		return 0;
+
+	if (panel->hbm_enabled) {
+		if (panel->hdr_hbm_active && dsi_panel_hdr_brightness(panel, bl_lvl)) {
+			panel->mi_bl_level = requested;
+			return 0;
+		}
+		rc = dsi_panel_set_hbm_locked(panel, false);
+		if (rc)
+			return rc;
+	}
 
 	DSI_DEBUG("backlight type:%d lvl:%d\n", bl->type, bl_lvl);
 	switch (bl->type) {
@@ -927,6 +1114,13 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		rc = -ENOTSUPP;
 	}
 
+	if (!rc && IS_ENABLED(CONFIG_DRM_RENOIR_PANEL_NOTIFY)) {
+		panel->mi_bl_ready = true;
+		panel->mi_bl_level = requested;
+		if (panel->mi_doze || panel->mi_doze_requested)
+			rc = renoir_panel_doze(panel, panel->mi_doze_requested,
+					       DSI_CMD_SET_NOLP);
+	}
 	return rc;
 }
 
@@ -2604,6 +2798,12 @@ const char *cmd_set_prop_map[DSI_CMD_SET_MAX] = {
 	"Privacy layer not parsed from DTSI, generated dynamically",
 	"Brightness not parsed from DTSI, generated dynamically",
 	"qcom,mdss-dsi-custom-on-command",
+	[DSI_CMD_SET_MI_DOZE_HBM] = "mi,mdss-dsi-doze-hbm-command",
+	[DSI_CMD_SET_MI_DOZE_LBM] = "mi,mdss-dsi-doze-lbm-command",
+	[DSI_CMD_SET_MI_DOZE_HBM_NOLP] = "mi,mdss-dsi-doze-hbm-nolp-command",
+	[DSI_CMD_SET_MI_DOZE_LBM_NOLP] = "mi,mdss-dsi-doze-lbm-nolp-command",
+	[DSI_CMD_SET_MI_HBM_ON] = "mi,mdss-dsi-hbm-on-command",
+	[DSI_CMD_SET_MI_HBM_OFF] = "mi,mdss-dsi-hbm-off-command",
 };
 
 /**
@@ -2665,6 +2865,12 @@ const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
 	"Privacy layer not parsed from DTSI, generated dynamically",
 	"Brightness not parsed from DTSI, generated dynamically",
 	"qcom,mdss-dsi-custom-on-command-state",
+	[DSI_CMD_SET_MI_DOZE_HBM] = "mi,mdss-dsi-doze-hbm-command-state",
+	[DSI_CMD_SET_MI_DOZE_LBM] = "mi,mdss-dsi-doze-lbm-command-state",
+	[DSI_CMD_SET_MI_DOZE_HBM_NOLP] = "mi,mdss-dsi-doze-hbm-nolp-command-state",
+	[DSI_CMD_SET_MI_DOZE_LBM_NOLP] = "mi,mdss-dsi-doze-lbm-nolp-command-state",
+	[DSI_CMD_SET_MI_HBM_ON] = "mi,mdss-dsi-hbm-on-command-state",
+	[DSI_CMD_SET_MI_HBM_OFF] = "mi,mdss-dsi-hbm-off-command-state",
 };
 
 /**
@@ -3019,6 +3225,7 @@ static int dsi_panel_parse_misc_features(struct dsi_panel *panel)
 	const char *string;
 	int i, rc = 0;
 
+	panel->mi_aod_nolp = utils->read_bool(utils->data, "mi,aod-nolp-command-enabled");
 	panel->ulps_feature_enabled =
 		utils->read_bool(utils->data, "qcom,ulps-enabled");
 
@@ -4973,6 +5180,85 @@ int dsi_panel_i2c_tx_cmd_set(struct dsi_panel *panel)
 	return rc;
 }
 
+static ssize_t hbm_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+
+	if (!display || !display->panel)
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", READ_ONCE(display->panel->hbm_enabled));
+}
+
+static ssize_t hdr_hbm_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+
+	if (!display || !display->panel)
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", READ_ONCE(display->panel->hdr_hbm_active));
+}
+
+static ssize_t panel_hbm_store(struct device *dev, const char *buf, size_t count, bool hdr)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+	bool enable;
+	int rc;
+
+	if (!display || !display->panel)
+		return -ENODEV;
+	rc = kstrtobool(buf, &enable);
+	if (!rc)
+		rc = dsi_panel_request_hbm(display->panel, enable, hdr);
+	if (rc)
+		return rc;
+	return count;
+}
+
+static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
+			const char *buf, size_t count)
+{
+	return panel_hbm_store(dev, buf, count, false);
+}
+
+static ssize_t hdr_hbm_store(struct device *dev, struct device_attribute *attr,
+			const char *buf, size_t count)
+{
+	return panel_hbm_store(dev, buf, count, true);
+}
+
+static DEVICE_ATTR_RW(hbm);
+static DEVICE_ATTR_RW(hdr_hbm);
+
+static struct attribute *renoir_hbm_attrs[] = {
+	&dev_attr_hbm.attr, &dev_attr_hdr_hbm.attr, NULL,
+};
+static const struct attribute_group renoir_hbm_group = { .attrs = renoir_hbm_attrs };
+
+void renoir_panel_bind(struct dsi_panel *panel)
+{
+	if (!IS_ENABLED(CONFIG_DRM_RENOIR_PANEL_NOTIFY) || !panel)
+		return;
+	mutex_lock(&panel->panel_lock);
+	panel->mi_removing = false;
+	mutex_unlock(&panel->panel_lock);
+	if (!sysfs_create_group(&panel->parent->kobj, &renoir_hbm_group))
+		panel->mi_hbm_sysfs = true;
+}
+
+void renoir_panel_unbind(struct dsi_panel *panel)
+{
+	if (!IS_ENABLED(CONFIG_DRM_RENOIR_PANEL_NOTIFY) || !panel)
+		return;
+	if (panel->mi_hbm_sysfs) {
+		sysfs_remove_group(&panel->parent->kobj, &renoir_hbm_group);
+		panel->mi_hbm_sysfs = false;
+	}
+	mutex_lock(&panel->panel_lock);
+	panel->mi_removing = true;
+	mutex_unlock(&panel->panel_lock);
+	cancel_delayed_work_sync(&panel->hdr_hbm_work);
+}
+
 struct dsi_panel *dsi_panel_get(struct device *parent,
 				struct device_node *of_node,
 				struct device_node *parser_node,
@@ -5124,6 +5410,8 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	drm_panel_add(&panel->drm_panel);
 
 	mutex_init(&panel->panel_lock);
+	panel->hbm_thermal_limited = true;
+	INIT_DELAYED_WORK(&panel->hdr_hbm_work, dsi_panel_hdr_hbm_timeout);
 
 	return panel;
 error:
@@ -5972,7 +6260,7 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 			"ibb", REGULATOR_MODE_IDLE);
 
 	if (panel->disp_op == MSM_DISP_OP_HWIO) {
-		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_LP1, false);
+		rc = renoir_panel_doze(panel, true, DSI_CMD_SET_LP1);
 		if (rc)
 			DSI_ERR("[%s] failed to send DSI_CMD_SET_LP1 cmd, rc=%d\n",
 				panel->name, rc);
@@ -6000,7 +6288,7 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 		goto exit;
 
 	if (panel->disp_op == MSM_DISP_OP_HWIO) {
-		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_LP2, false);
+		rc = renoir_panel_doze(panel, true, DSI_CMD_SET_LP2);
 		if (rc)
 			DSI_ERR("[%s] failed to send DSI_CMD_SET_LP2 cmd, rc=%d\n",
 				panel->name, rc);
@@ -6055,7 +6343,7 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 	     panel->power_mode == SDE_MODE_DPMS_LP2))
 		dsi_pwr_panel_regulator_mode_set(&panel->power_info,
 			"ibb", REGULATOR_MODE_NORMAL);
-	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_NOLP, false);
+	rc = renoir_panel_doze(panel, false, DSI_CMD_SET_NOLP);
 	if (rc)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_NOLP cmd, rc=%d\n",
 		       panel->name, rc);
@@ -7591,6 +7879,12 @@ int dsi_panel_disable(struct dsi_panel *panel)
 			rc = 0;
 		}
 	}
+	panel->hbm_enabled = false;
+	panel->hdr_hbm_active = false;
+	panel->mi_doze = 0;
+	panel->mi_doze_requested = false;
+	panel->mi_bl_ready = false;
+	cancel_delayed_work(&panel->hdr_hbm_work);
 	panel->panel_initialized = false;
 	panel->power_mode = SDE_MODE_DPMS_OFF;
 

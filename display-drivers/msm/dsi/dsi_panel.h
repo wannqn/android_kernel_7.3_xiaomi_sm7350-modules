@@ -419,6 +419,19 @@ struct dsi_panel {
 	bool skip_pwr;
 	bool ttw_enabled;
 	bool panel_initialized;
+	/* Renoir K9 state, serialized with panel_lock. Commands come from DT. */
+	unsigned int mi_bl_level;
+	unsigned int mi_doze;
+	bool mi_doze_requested;
+	bool mi_bl_ready;
+	bool mi_aod_nolp;
+	bool hbm_enabled;
+	bool hdr_hbm_active;
+	bool hbm_thermal_limited;
+	bool mi_hbm_sysfs;
+	bool mi_removing;
+	unsigned long hdr_hbm_expires, hdr_hbm_deadline, hdr_hbm_cooldown;
+	struct delayed_work hdr_hbm_work;
 	bool te_using_watchdog_timer;
 	bool disable_cesta_hw_sleep;
 	struct dsi_qsync_capabilities qsync_caps;
@@ -551,6 +564,8 @@ int dsi_panel_unprepare(struct dsi_panel *panel);
 int dsi_panel_post_unprepare(struct dsi_panel *panel);
 
 int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl);
+void renoir_panel_bind(struct dsi_panel *panel);
+void renoir_panel_unbind(struct dsi_panel *panel);
 
 int dsi_panel_update_pps(struct dsi_panel *panel);
 

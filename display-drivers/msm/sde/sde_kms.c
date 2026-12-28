@@ -2558,13 +2558,11 @@ static int _sde_kms_setup_displays(struct drm_device *dev,
 					&dsi_ops,
 					connector_poll,
 					DRM_MODE_CONNECTOR_DSI, false);
-		if (!IS_ERR_OR_NULL(connector)) {
-			priv->encoders[priv->num_encoders++] = encoder;
-			priv->connectors[priv->num_connectors++] = connector;
-		} else {
-			SDE_ERROR("dsi %d connector init failed\n", i);
-			dsi_display_drm_bridge_deinit(display);
+		if (IS_ERR_OR_NULL(connector)) {
+			SDE_ERROR("dsi %d connector init failed: %ld\n", i,
+				  connector ? PTR_ERR(connector) : -ENODEV);
 			sde_encoder_destroy(encoder);
+			dsi_display_drm_bridge_deinit(display);
 			continue;
 		}
 
@@ -2572,11 +2570,15 @@ static int _sde_kms_setup_displays(struct drm_device *dev,
 					encoder, connector);
 		if (rc) {
 			SDE_ERROR("dsi %d ext bridge init failed\n", rc);
-			dsi_display_drm_bridge_deinit(display);
 			sde_connector_destroy(connector);
 			sde_encoder_destroy(encoder);
+			dsi_display_drm_bridge_deinit(display);
 			continue;
 		}
+
+		priv->bridges[priv->num_bridges++] = drm_bridge_chain_get_first_bridge(encoder);
+		priv->encoders[priv->num_encoders++] = encoder;
+		priv->connectors[priv->num_connectors++] = connector;
 
 		dsc_count += info.dsc_count;
 		mixer_count += info.lm_count;

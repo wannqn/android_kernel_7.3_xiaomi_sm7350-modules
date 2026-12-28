@@ -4374,6 +4374,8 @@ static int sde_cache_parse_dt(struct device_node *np,
 		return 0;
 	}
 
+	of_node_put(llcc_node);
+
 	for (i = 0; i < SDE_SYS_CACHE_MAX; i++) {
 		struct sde_sc_cfg *sc_cfg = &sde_cfg->sc_cfg[i];
 		u32 usecase_id = 0;
@@ -4391,7 +4393,7 @@ static int sde_cache_parse_dt(struct device_node *np,
 		slice = llcc_slice_getd(usecase_id);
 		if (IS_ERR_OR_NULL(slice)) {
 			SDE_ERROR("failed to get system cache %ld\n", PTR_ERR(slice));
-			return -EINVAL;
+			return slice ? PTR_ERR(slice) : -ENODEV;
 		}
 
 		sc_cfg->llcc_uid = usecase_id;
@@ -7902,5 +7904,5 @@ struct sde_mdss_cfg *sde_hw_catalog_init(struct drm_device *dev)
 
 end:
 	sde_hw_catalog_deinit(sde_cfg);
-	return NULL;
+	return ERR_PTR(rc);
 }

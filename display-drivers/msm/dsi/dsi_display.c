@@ -19,6 +19,7 @@
 #include "hfi_connector.h"
 #include "msm_mmu.h"
 #include "dsi_display.h"
+#include "../mi_disp/mi_dsi_notify.h"
 #include "dsi_panel.h"
 #include "dsi_ctrl.h"
 #include "dsi_ctrl_hw.h"
@@ -61,6 +62,101 @@ static struct dsi_display_boot_param boot_displays[MAX_DSI_ACTIVE_DISPLAY] = {
 	{.boot_param = dsi_display_primary},
 	{.boot_param = dsi_display_secondary},
 };
+
+#if IS_ENABLED(CONFIG_DRM_RENOIR_PANEL_NOTIFY)
+static char oled_wp[32], sec_oled_wp[32];
+module_param_string(oled_wp, oled_wp, sizeof(oled_wp), 0444);
+module_param_string(sec_oled_wp, sec_oled_wp, sizeof(sec_oled_wp), 0444);
+
+static ssize_t wp_info_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+	const char *wp = !strcmp(display->display_type, "primary") ? oled_wp : sec_oled_wp;
+
+	return wp[0] ? sysfs_emit(buf, "%s\n", wp) : -ENODATA;
+}
+static DEVICE_ATTR_RO(wp_info);
+
+static ssize_t dynamic_fps_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+	u32 fps = 0;
+
+	mutex_lock(&display->display_lock);
+	if (display->panel && display->panel->cur_mode)
+		fps = display->panel->cur_mode->timing.refresh_rate;
+	mutex_unlock(&display->display_lock);
+	return fps ? sysfs_emit(buf, "%u\n", fps) : sysfs_emit(buf, "null\n");
+}
+static DEVICE_ATTR_RO(dynamic_fps);
+
+static struct attribute *mi_display_attrs[] = {
+	&dev_attr_dynamic_fps.attr,
+	&dev_attr_wp_info.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mi_display);
+static DEFINE_MUTEX(mi_class_lock);
+static struct class *mi_class;
+static unsigned int mi_users;
+
+static void mi_display_sysfs_add(struct dsi_display *display)
+{
+	struct device *dev;
+	int id = strcmp(display->display_type, "primary") ? 1 : 0;
+
+	mutex_lock(&mi_class_lock);
+	if (!mi_class) {
+		struct class *class = class_create("mi_display");
+
+		if (IS_ERR(class)) {
+			DSI_WARN("failed to create mi_display class: %ld\n", PTR_ERR(class));
+			goto out;
+		}
+		mi_class = class;
+	}
+	dev = device_create_with_groups(mi_class, &display->pdev->dev, 0, display,
+					mi_display_groups, "disp-DSI-%d", id);
+	if (IS_ERR(dev)) {
+		DSI_WARN("failed to create mi_display device: %ld\n", PTR_ERR(dev));
+		if (!mi_users) {
+			class_destroy(mi_class);
+			mi_class = NULL;
+		}
+	} else {
+		display->renoir_class_dev = dev;
+		mi_users++;
+	}
+out:
+	mutex_unlock(&mi_class_lock);
+}
+
+static void mi_display_sysfs_remove(struct dsi_display *display)
+{
+	mutex_lock(&mi_class_lock);
+	if (display->renoir_class_dev) {
+		device_unregister(display->renoir_class_dev);
+		display->renoir_class_dev = NULL;
+		if (!--mi_users) {
+			class_destroy(mi_class);
+			mi_class = NULL;
+		}
+	}
+	mutex_unlock(&mi_class_lock);
+}
+
+static void mi_display_sysfs_fps_notify(struct dsi_display *display)
+{
+	mutex_lock(&mi_class_lock);
+	if (display->renoir_class_dev)
+		sysfs_notify(&display->renoir_class_dev->kobj, NULL, "dynamic_fps");
+	mutex_unlock(&mi_class_lock);
+}
+#else
+static inline void mi_display_sysfs_add(struct dsi_display *display) {}
+static inline void mi_display_sysfs_remove(struct dsi_display *display) {}
+static inline void mi_display_sysfs_fps_notify(struct dsi_display *display) {}
+#endif
 
 static void dsi_display_panel_id_notification(struct dsi_display *display);
 
@@ -1493,11 +1589,19 @@ int dsi_display_set_power(struct drm_connector *connector,
 {
 	struct dsi_display *display = disp;
 	int rc = 0;
+	bool notify;
 
 	if (!display || !display->panel) {
 		DSI_ERR("invalid display/panel\n");
 		return -EINVAL;
 	}
+
+	notify = power_mode == SDE_MODE_DPMS_LP1 || power_mode == SDE_MODE_DPMS_LP2 ||
+			(power_mode == SDE_MODE_DPMS_ON &&
+			 (display->panel->power_mode == SDE_MODE_DPMS_LP1 ||
+			  display->panel->power_mode == SDE_MODE_DPMS_LP2));
+	if (notify)
+		mi_dsi_notify(display, MI_DISP_DPMS_EARLY_EVENT, power_mode);
 
 	switch (power_mode) {
 	case SDE_MODE_DPMS_LP1:
@@ -1534,8 +1638,11 @@ int dsi_display_set_power(struct drm_connector *connector,
 	DSI_DEBUG("Power mode transition from %d to %d %s",
 			display->panel->power_mode, power_mode,
 			rc ? "failed" : "successful");
-	if (!rc)
+	if (!rc) {
 		display->panel->power_mode = power_mode;
+		if (notify)
+			mi_dsi_notify(display, MI_DISP_DPMS_EVENT, power_mode);
+	}
 
 	return rc;
 }
@@ -6692,7 +6799,13 @@ static int dsi_display_bind(struct device *dev,
 		display->display_type = "primary";
 	}
 
-	goto error;
+	/* Do not publish sysfs while holding a lock its readers may take. */
+	mutex_unlock(&display->display_lock);
+	if (!rc) {
+		mi_display_sysfs_add(display);
+		renoir_panel_bind(display->panel);
+	}
+	return rc;
 
 error_host_deinit:
 	(void)dsi_display_mipi_host_deinit(display);
@@ -6734,11 +6847,13 @@ static void dsi_display_unbind(struct device *dev,
 	}
 
 	display = platform_get_drvdata(pdev);
-	if (!display || !display->panel_node) {
+	if (!display || (!display->panel_node && !display->fw)) {
 		DSI_ERR("invalid display\n");
 		return;
 	}
 
+	renoir_panel_unbind(display->panel);
+	mi_display_sysfs_remove(display);
 	mutex_lock(&display->display_lock);
 
 	/* remove the display from the manager list */
@@ -7230,27 +7345,30 @@ int dsi_display_drm_bridge_init(struct dsi_display *display,
 	}
 
 	if (display->bridge) {
-		DSI_ERR("display is already initialize\n");
+		rc = -EALREADY;
+		DSI_ERR("display is already initialized\n");
 		goto error;
 	}
-
-	bridge = dsi_drm_bridge_init(display, display->drm_dev, enc);
-	if (IS_ERR_OR_NULL(bridge)) {
-		rc = PTR_ERR(bridge);
-		DSI_ERR("[%s] brige init failed, %d\n", display->name, rc);
-		goto error;
-	}
-
-	display->bridge = bridge;
-	priv->bridges[priv->num_bridges++] = &bridge->base;
 
 	if (display->tx_cmd_buf == NULL &&
 			!(display->ctrl->ctrl->disp_op == MSM_DISP_OP_HFI &&
 			display->trusted_vm_env)) {
 		rc = dsi_host_alloc_cmd_tx_buffer(display);
-		if (rc)
-			DSI_ERR("failed to allocate cmd tx buffer memory\n");
+		if (rc) {
+			DSI_ERR("failed to allocate cmd tx buffer memory: %d\n", rc);
+			goto error;
+		}
 	}
+
+	bridge = dsi_drm_bridge_init(display, display->drm_dev, enc);
+	if (IS_ERR_OR_NULL(bridge)) {
+		rc = bridge ? PTR_ERR(bridge) : -ENOMEM;
+		DSI_ERR("[%s] brige init failed, %d\n", display->name, rc);
+		goto error;
+	}
+
+	display->bridge = bridge;
+
 
 	/* cache SDE CESTA client with ctrl for AOSS VCD voting */
 	display_for_each_ctrl(i, display) {
@@ -8322,17 +8440,18 @@ static int dsi_display_get_modes_helper(struct dsi_display *display,
 		else
 			nondsc_modes++;
 
-		/*
-		 * Update the host_config.dst_format for compressed RGB101010 pixel format
-		 * when there is no widebus support or the link is sized for RGB888.
+		/* A later modeset restores pixel_format_caps into the host.
+		 * Normalize both representations when this DSC link needs RGB888.
 		 */
-		if (host->dst_format == DSI_PIXEL_FORMAT_RGB101010 &&
-				display_mode.timing.dsc_enabled &&
-				(!display_mode.priv_info->widebus_support ||
-				display_mode.priv_info->dsc.rgb888_link)) {
-			host->dst_format = DSI_PIXEL_FORMAT_RGB888;
-			DSI_DEBUG("updated dst_format from %d to %d\n",
-					DSI_PIXEL_FORMAT_RGB101010, host->dst_format);
+		if (display_mode.timing.dsc_enabled &&
+		    (!display_mode.priv_info->widebus_support ||
+		     display_mode.priv_info->dsc.rgb888_link)) {
+			if (host->dst_format == DSI_PIXEL_FORMAT_RGB101010)
+				host->dst_format = DSI_PIXEL_FORMAT_RGB888;
+			if (display_mode.pixel_format_caps == DSI_PIXEL_FORMAT_RGB101010) {
+				display_mode.pixel_format_caps = DSI_PIXEL_FORMAT_RGB888;
+				display_mode.bpp = dsi_pixel_format_to_bpp(display_mode.pixel_format_caps);
+			}
 		}
 
 		num_dfps_rates = ((!dfps_caps.dfps_support ||
@@ -9196,6 +9315,7 @@ int dsi_display_set_mode(struct dsi_display *display,
 			 u32 flags)
 {
 	int rc = 0;
+	int changed_fps = 0;
 	struct dsi_display_mode adj_mode;
 	struct dsi_mode_info timing;
 
@@ -9242,9 +9362,15 @@ int dsi_display_set_mode(struct dsi_display *display,
 			timing.h_active, timing.v_active, timing.refresh_rate,
 			adj_mode.priv_info->clk_rate_hz);
 
+	if (display->panel->cur_mode->timing.refresh_rate != timing.refresh_rate)
+		changed_fps = timing.refresh_rate;
 	memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
 error:
 	mutex_unlock(&display->display_lock);
+	if (!rc && changed_fps) {
+		mi_dsi_notify(display, MI_DISP_FPS_CHANGE_EVENT, changed_fps);
+		mi_display_sysfs_fps_notify(display);
+	}
 	return rc;
 }
 

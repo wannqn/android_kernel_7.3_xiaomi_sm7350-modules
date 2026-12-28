@@ -260,6 +260,7 @@ struct dsi_display_ops {
  */
 struct dsi_display {
 	struct platform_device *pdev;
+	struct device *renoir_class_dev;
 	struct drm_device *drm_dev;
 	struct drm_connector *drm_conn;
 	struct drm_connector *ext_conn;

@@ -14,6 +14,7 @@
 #include "msm_kms.h"
 #include "sde_connector.h"
 #include "dsi_drm.h"
+#include "../mi_disp/mi_dsi_notify.h"
 #include "sde_trace.h"
 #include "sde_dbg.h"
 #include "msm_drv.h"
@@ -210,6 +211,7 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
 	struct dsi_display *display;
 	enum msm_disp_op disp_op;
+	int lp;
 
 	if (!bridge) {
 		DSI_ERR("Invalid params\n");
@@ -260,6 +262,9 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 		return;
 	}
 
+	lp = sde_connector_get_lp(display->drm_conn);
+	mi_dsi_notify(display, MI_DISP_DPMS_EARLY_EVENT, lp);
+
 	/*
 	 * POMS (HFI mode only): HFI_COMMAND_DISPLAY_SET_MODE was already sent
 	 * from dsi_bridge_disable() before the disable sequence began.
@@ -285,6 +290,8 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 				c_bridge->id, rc);
 		(void)display->display_ops.display_unprepare[disp_op](c_bridge->display);
 	}
+	if (!rc)
+		mi_dsi_notify(display, MI_DISP_DPMS_EVENT, lp);
 	SDE_ATRACE_END("dsi_display_enable");
 
 	rc = dsi_display_splash_res_cleanup(c_bridge->display);
@@ -390,6 +397,7 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 	struct dsi_display *display;
 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
 	enum msm_disp_op disp_op;
+	int lp;
 
 	if (!c_bridge || !c_bridge->display) {
 		DSI_ERR("Invalid params\n");
@@ -398,6 +406,10 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 
 	display = c_bridge->display;
 
+	lp = sde_connector_get_lp(display->drm_conn);
+	if (lp == SDE_MODE_DPMS_ON)
+		lp = MI_DISP_DPMS_POWERDOWN;
+	mi_dsi_notify(display, MI_DISP_DPMS_EARLY_EVENT, lp);
 	SDE_ATRACE_BEGIN("dsi_bridge_post_disable");
 	SDE_ATRACE_BEGIN("dsi_display_disable");
 
@@ -421,6 +433,7 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 		SDE_ATRACE_END("dsi_bridge_post_disable");
 		return;
 	}
+	mi_dsi_notify(display, MI_DISP_DPMS_EVENT, lp);
 	SDE_ATRACE_END("dsi_bridge_post_disable");
 }
 

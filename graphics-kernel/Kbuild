@@ -16,7 +16,7 @@ ifeq ($(CONFIG_QTI_QUIN_GVM),)
 	endif
 endif
 
-ifeq ($(or $(CONFIG_ARCH_LAHAINA), $(CONFIG_ARCH_YUPIK)), y)
+ifneq ($(filter y,$(CONFIG_ARCH_LAHAINA) $(CONFIG_ARCH_YUPIK) $(CONFIG_ARCH_SHIMA)),)
 	include $(KGSL_PATH)/config/gki_lahaina.conf
 endif
 ifeq ($(CONFIG_ARCH_WAIPIO), y)
