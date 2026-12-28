@@ -521,7 +521,7 @@ static struct msm_vidc_ctrl msm_venc_ctrls[] = {
 		.type = V4L2_CTRL_TYPE_BITMASK,
 		.minimum = EXTRADATA_NONE,
 		.maximum = EXTRADATA_ADVANCED | EXTRADATA_ENC_INPUT_ROI |
-			EXTRADATA_ENC_INPUT_HDR10PLUS |
+			EXTRADATA_ENC_INPUT_HDR10PLUS | EXTRADATA_ENC_INPUT_CROP |
 			EXTRADATA_ENC_INPUT_CVP | EXTRADATA_ENC_FRAME_QP,
 		.default_value = EXTRADATA_NONE,
 		.menu_skip_mask = 0,
@@ -595,6 +595,16 @@ static struct msm_vidc_ctrl msm_venc_ctrls[] = {
 			V4L2_MPEG_VIDC_VIDEO_HEVC_MAX_HIER_CODING_LAYER_0,
 		.step = 1,
 		.menu_skip_mask = 0,
+	},
+	{
+		.id = V4L2_CID_MPEG_VIDC_VENC_COMPLEXITY,
+		.name = "Encoder complexity",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.minimum = 0,
+		.maximum = 100,
+		.default_value = 100,
+		.step = 1,
+		.qmenu = NULL,
 	},
 	{
 		.id = V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_TYPE,
@@ -1777,7 +1787,8 @@ int msm_venc_s_ctrl(struct msm_vidc_inst *inst, struct v4l2_ctrl *ctrl)
 			inst->prop.extradata_ctrls |= ctrl->val;
 
 		if ((inst->prop.extradata_ctrls & EXTRADATA_ENC_INPUT_ROI) ||
-		(inst->prop.extradata_ctrls & EXTRADATA_ENC_INPUT_HDR10PLUS)) {
+		(inst->prop.extradata_ctrls & EXTRADATA_ENC_INPUT_HDR10PLUS) ||
+		(inst->prop.extradata_ctrls & EXTRADATA_ENC_INPUT_CROP)) {
 			f = &inst->fmts[INPUT_PORT].v4l2_fmt;
 			f->fmt.pix_mp.num_planes = 2;
 			f->fmt.pix_mp.plane_fmt[1].sizeimage =
@@ -1972,6 +1983,9 @@ int msm_venc_s_ctrl(struct msm_vidc_inst *inst, struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_MPEG_VIDC_VIDEO_FULL_RANGE:
 		inst->full_range = ctrl->val;
+		break;
+	case V4L2_CID_MPEG_VIDC_VENC_COMPLEXITY:
+		/* Applied at firmware performance-mode selection for non-RT sessions. */
 		break;
 	case V4L2_CID_MPEG_VIDC_VENC_BITRATE_BOOST:
 		inst->boost_enabled = true;
@@ -4631,6 +4645,12 @@ int msm_venc_set_extradata(struct msm_vidc_inst *inst)
 			HFI_PROPERTY_PARAM_VENC_HDR10PLUS_METADATA_EXTRADATA,
 			0x1);
 		}
+	}
+
+	if (inst->prop.extradata_ctrls & EXTRADATA_ENC_INPUT_CROP) {
+		rc = msm_comm_set_index_extradata(inst, MSM_VIDC_EXTRADATA_INPUT_CROP, 1);
+		if (rc)
+			return rc;
 	}
 
 	if(!msm_vidc_cvp_usage)

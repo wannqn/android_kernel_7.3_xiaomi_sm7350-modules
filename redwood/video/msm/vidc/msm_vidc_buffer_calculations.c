@@ -1071,6 +1071,12 @@ u32 msm_vidc_calculate_enc_input_extra_size(struct msm_vidc_inst *inst)
 		extradata_count++;
 	}
 
+	if (inst->prop.extradata_ctrls & EXTRADATA_ENC_INPUT_CROP) {
+		/* Indexed input-crop metadata has its own header and type word. */
+		size += sizeof(struct msm_vidc_extradata_index);
+		extradata_count++;
+	}
+
 	/* Add extradata header sizes including EXTRADATA_NONE */
 	if (size)
 		size += sizeof(struct msm_vidc_extradata_header) *
