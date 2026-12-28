@@ -9,6 +9,9 @@
 #include <linux/dma-direction.h>
 #include <linux/of_platform.h>
 #include <linux/iommu.h>
+#ifdef CONFIG_SHIMA_CAMERA_SECURE_CMA
+#include <linux/qcom-iommu-util.h>
+#endif
 #include <linux/slab.h>
 #include <linux/dma-mapping.h>
 #include <linux/of_address.h>
@@ -131,6 +134,7 @@ struct cam_context_bank_info {
 	uint8_t secheap_support;
 	uint8_t qdss_support;
 	dma_addr_t qdss_phy_addr;
+	bool fault_registered;
 	bool is_fw_allocated;
 	bool is_secheap_allocated;
 	bool is_qdss_allocated;
@@ -808,12 +812,12 @@ static int cam_smmu_iommu_fault_handler(struct iommu_domain *domain,
 
 	cb_name = (char *)token;
 	/* Check whether it is in the table */
-	for (idx = 0; idx < iommu_cb_set.cb_num; idx++) {
+	for (idx = 0; idx < READ_ONCE(iommu_cb_set.cb_init_count); idx++) {
 		if (!strcmp(iommu_cb_set.cb_info[idx].name[0], cb_name))
 			break;
 	}
 
-	if (idx < 0 || idx >= iommu_cb_set.cb_num) {
+	if (idx < 0 || idx >= READ_ONCE(iommu_cb_set.cb_init_count)) {
 		CAM_ERR(CAM_SMMU,
 			"Error: index is not valid, index = %d, token = %s",
 			idx, cb_name);
@@ -2033,7 +2037,12 @@ static int cam_smmu_map_buffer_validate(struct dma_buf *buf,
 		goto err_buf_unmap_attach;
 	}
 
-	if (iommu_cb_set.force_cache_allocs)
+	if (iommu_cb_set.force_cache_allocs
+#ifdef CONFIG_SHIMA_CAMERA_SECURE_CMA
+	    || (cb->coherency_mode == CAM_SMMU_DMA_COHERENT_HINT_CACHED &&
+		buf->exp_name && !strcmp(buf->exp_name, "qcom,system"))
+#endif
+	    )
 		prot |= IOMMU_CACHE;
 
 	prot |= IOMMU_READ | IOMMU_WRITE;
@@ -3511,12 +3520,14 @@ EXPORT_SYMBOL(cam_smmu_destroy_handle);
 
 static void cam_smmu_deinit_cb(struct cam_context_bank_info *cb)
 {
-	if (cb->io_support) {
+	cb->domain = NULL;
+
+	if (!IS_ERR_OR_NULL(cb->io_mem_pool)) {
 		gen_pool_destroy(cb->io_mem_pool);
-		cb->domain = NULL;
+		cb->io_mem_pool = NULL;
 	}
 
-	if (cb->shared_support) {
+	if (!IS_ERR_OR_NULL(cb->shared_mem_pool)) {
 		gen_pool_destroy(cb->shared_mem_pool);
 		cb->shared_mem_pool = NULL;
 	}
@@ -3527,15 +3538,32 @@ static void cam_smmu_deinit_cb(struct cam_context_bank_info *cb)
 	}
 }
 
-static void cam_smmu_release_cb(struct platform_device *pdev)
+static void cam_smmu_release_cb(struct device *dev)
 {
 	int i = 0;
 
+	/* Unregister all IRQ callbacks before destroying any bank or its lock. */
+	for (i = 0; i < iommu_cb_set.cb_init_count; i++) {
+		struct cam_context_bank_info *cb = &iommu_cb_set.cb_info[i];
+
+		if (!cb->fault_registered)
+			continue;
+#ifdef CONFIG_SHIMA_CAMERA_SECURE_CMA
+		WARN_ON(qcom_iommu_set_fault_handler_sync(cb->domain, NULL,
+			(void *)cb->name[0]));
+#else
+		iommu_set_fault_handler(cb->domain, NULL, NULL);
+#endif
+		cb->fault_registered = false;
+	}
 	for (i = 0; i < iommu_cb_set.cb_num; i++)
 		cam_smmu_deinit_cb(&iommu_cb_set.cb_info[i]);
+	cam_smmu_reset_iommu_table(CAM_SMMU_TABLE_DEINIT);
 
-	devm_kfree(&pdev->dev, iommu_cb_set.cb_info);
+	devm_kfree(dev, iommu_cb_set.cb_info);
+	iommu_cb_set.cb_info = NULL;
 	iommu_cb_set.cb_num = 0;
+	iommu_cb_set.cb_init_count = 0;
 }
 
 static struct gen_pool *
@@ -3630,7 +3658,7 @@ static int cam_smmu_setup_cb(struct cam_context_bank_info *cb,
 
 	return rc;
 end:
-	if (cb->shared_support) {
+	if (!IS_ERR_OR_NULL(cb->shared_mem_pool)) {
 		gen_pool_destroy(cb->shared_mem_pool);
 		cb->shared_mem_pool = NULL;
 	}
@@ -3960,7 +3988,7 @@ static int cam_populate_smmu_context_banks(struct device *dev,
 	cb->num_shared_hdl = of_property_count_strings(dev->of_node,
 		"cam-smmu-label");
 
-	if (cb->num_shared_hdl >
+	if (cb->num_shared_hdl <= 0 || cb->num_shared_hdl >
 		CAM_SMMU_SHARED_HDL_MAX) {
 		CAM_ERR(CAM_CDM, "Invalid count of client names count=%d",
 			cb->num_shared_hdl);
@@ -4031,33 +4059,32 @@ static int cam_populate_smmu_context_banks(struct device *dev,
 	}
 
 	cb->domain = iommu_get_domain_for_dev(dev);
-	if (IS_ERR_OR_NULL(cb->domain)) {
+	if (!cb->domain) {
 		CAM_ERR(CAM_SMMU, "Invalid domain for device");
-		rc= PTR_ERR(cb->domain);
-		goto cb_init_fail;
+		return -ENODEV;
 	}
-	if (cb->io_support && cb->domain)
-		iommu_set_fault_handler(cb->domain,
-			cam_smmu_iommu_fault_handler,
-			(void *)cb->name[0]);
 
 	if (!dev->dma_parms)
-		dev->dma_parms = devm_kzalloc(dev,
-			sizeof(*dev->dma_parms), GFP_KERNEL);
+		return -EINVAL;
 
-	if (!dev->dma_parms) {
-		CAM_WARN(CAM_SMMU,
-			"Failed to allocate dma_params");
-		dev->dma_parms = NULL;
-		goto end;
-	}
+	dma_set_max_seg_size(dev, UINT_MAX);
+	dma_set_seg_boundary(dev, ULONG_MAX);
 
-	dma_set_max_seg_size(dev, DMA_BIT_MASK(32));
-	dma_set_seg_boundary(dev, (unsigned long)DMA_BIT_MASK(64));
-
-end:
-	/* increment count to next bank */
 	iommu_cb_set.cb_init_count++;
+	if (cb->io_support) {
+#ifdef CONFIG_SHIMA_CAMERA_SECURE_CMA
+		rc = qcom_iommu_set_fault_handler_sync(cb->domain,
+			cam_smmu_iommu_fault_handler, (void *)cb->name[0]);
+		if (rc) {
+			iommu_cb_set.cb_init_count--;
+			return rc;
+		}
+#else
+		iommu_set_fault_handler(cb->domain, cam_smmu_iommu_fault_handler,
+					(void *)cb->name[0]);
+#endif
+		cb->fault_registered = true;
+	}
 	CAM_DBG(CAM_SMMU, "X: cb init count :%d", iommu_cb_set.cb_init_count);
 
 cb_init_fail:
@@ -4121,9 +4148,8 @@ static int cam_smmu_cb_component_bind(struct device *dev,
 
 	rc = cam_populate_smmu_context_banks(dev, CAM_ARM_SMMU);
 	if (rc < 0) {
-		CAM_ERR(CAM_SMMU, "Error: populating context banks");
-		cam_smmu_release_cb(pdev);
-		return -ENOMEM;
+		CAM_ERR(CAM_SMMU, "Error populating %s: %d", pdev->name, rc);
+		return rc;
 	}
 
 	CAM_DBG(CAM_SMMU, "CB component bound successfully");
@@ -4174,6 +4200,12 @@ const static struct component_ops cam_smmu_cb_qsmmu_component_ops = {
 static int cam_smmu_component_bind(struct device *dev,
 	struct device *master_dev, void *data)
 {
+	int rc;
+
+	rc = cam_alloc_smmu_context_banks(dev);
+	if (rc)
+		return rc;
+
 	INIT_WORK(&iommu_cb_set.smmu_work, cam_smmu_page_fault_work);
 	mutex_init(&iommu_cb_set.payload_list_lock);
 	INIT_LIST_HEAD(&iommu_cb_set.payload_list);
@@ -4189,16 +4221,7 @@ static int cam_smmu_component_bind(struct device *dev,
 static void cam_smmu_component_unbind(struct device *dev,
 	struct device *master_dev, void *data)
 {
-	struct platform_device *pdev = to_platform_device(dev);
-
-	/* release all the context banks and memory allocated */
-	cam_smmu_reset_iommu_table(CAM_SMMU_TABLE_DEINIT);
-	if (dev && dev->dma_parms) {
-		devm_kfree(dev, dev->dma_parms);
-		dev->dma_parms = NULL;
-	}
-
-	cam_smmu_release_cb(pdev);
+	cam_smmu_release_cb(dev);
 	debugfs_remove_recursive(iommu_cb_set.dentry);
 	iommu_cb_set.dentry = NULL;
 }
@@ -4214,15 +4237,8 @@ static int cam_smmu_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	g_camsmmu_pdev = pdev;
 
-	dev->dma_parms = NULL;
 	CAM_DBG(CAM_SMMU, "Adding SMMU component: %s", pdev->name);
 	if (of_device_is_compatible(dev->of_node, "qcom,msm-cam-smmu")) {
-		rc = cam_alloc_smmu_context_banks(dev);
-		if (rc < 0) {
-			CAM_ERR(CAM_SMMU, "Failed in allocating context banks");
-			return -ENOMEM;
-		}
-
 		rc = component_add(&pdev->dev, &cam_smmu_component_ops);
 	} else if (of_device_is_compatible(dev->of_node,
 		"qcom,msm-cam-smmu-cb")) {

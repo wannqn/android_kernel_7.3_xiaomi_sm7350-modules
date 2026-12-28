@@ -1,0 +1,62 @@
+{
+  "arm64_composite": "3617304fb738286c2e69ac2dc9b06d5a592ea1ecfcd34cd28929e7e6b07b092a",
+  "actual_dt_sha256": "429cfbc01f3e194d6f37b334ddd4a2bca5fec4e3e146513a8f0b29da70a18df5",
+  "common_uapi_structures": 183,
+  "layout_and_ioctl_checks": 410,
+  "checked_imports": [
+    "dma_heap_find",
+    "dma_heap_put",
+    "qcom_iommu_set_fault_handler_sync",
+    "qcom_scm_camera_protect_phy_lanes",
+    "qcom_secure_cma_heap_alloc",
+    "qti_flash_led_prepare",
+    "synx_deregister_ops",
+    "synx_register_ops"
+  ],
+  "slots": [
+    {
+      "slot": 0,
+      "cci": 0,
+      "master": 1,
+      "csiphy": 1,
+      "position": "wide"
+    },
+    {
+      "slot": 1,
+      "cci": 0,
+      "master": 0,
+      "csiphy": 5,
+      "position": "front"
+    },
+    {
+      "slot": 2,
+      "cci": 1,
+      "master": 0,
+      "csiphy": 0,
+      "position": "macro"
+    },
+    {
+      "slot": 3,
+      "cci": 1,
+      "master": 1,
+      "csiphy": 3,
+      "position": "ultra"
+    }
+  ],
+  "enabled_hardware": {
+    "qcom,cci": 2,
+    "qcom,csiphy-v1.2.4": 6,
+    "qcom,vfe580": 3,
+    "qcom,vfe-lite580": 2,
+    "qcom,csid580": 3,
+    "qcom,csid-lite580": 2,
+    "qcom,eeprom": 4,
+    "qcom,actuator": 2,
+    "qcom,camera-flash": 3,
+    "qcom,msm-cam-smmu-cb": 5,
+    "qcom,ois": 0,
+    "qcom,cam-icp": 1,
+    "qcom,cam-jpeg": 1
+  },
+  "physical_test": false
+}
