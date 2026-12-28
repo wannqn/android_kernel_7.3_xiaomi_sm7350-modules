@@ -187,6 +187,9 @@ struct cnss_pci_data {
 	u32 wake_counter;
 	u8 monitor_wake_intr;
 	struct iommu_domain *iommu_domain;
+#ifdef CONFIG_RENOIR_CNSS
+	bool renoir_fault_owned;
+#endif
 	u8 smmu_s1_enable;
 	dma_addr_t smmu_iova_start;
 	size_t smmu_iova_len;
@@ -421,6 +424,9 @@ int cnss_pci_get_user_msi_assignment(struct cnss_pci_data *pci_priv,
 				     int *num_vectors,
 				     u32 *user_base_data,
 				     u32 *base_vector);
+#ifdef CONFIG_RENOIR_CNSS
+int cnss_renoir_claim_fault(struct cnss_pci_data *pci_priv);
+#endif
 void cnss_register_iommu_fault_handler_irq(struct cnss_pci_data *pci_priv);
 void cnss_pci_start_xdump_timer(struct cnss_pci_data *pci_priv);
 int cnss_pci_get_msi_address(struct cnss_pci_data *pci_priv, u32 *msi_addr_low,

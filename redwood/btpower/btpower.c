@@ -191,6 +191,8 @@ static const struct of_device_id bt_power_match_table[] = {
 static int bt_power_vreg_set(enum bt_power_modes mode);
 static int btpower_enable_ipa_vreg(struct btpower_platform_data *pdata);
 
+/* Fixed unsized ioctl response used by the QCA6490 HAL: 32 words. */
+static_assert((BT_VDD_SMPS_CURRENT + 1) * sizeof(int) == 128);
 static int bt_power_src_status[BT_POWER_SRC_SIZE];
 static struct btpower_platform_data *bt_power_pdata;
 static bool previous;

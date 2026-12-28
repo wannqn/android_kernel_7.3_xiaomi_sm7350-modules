@@ -550,12 +550,30 @@ static int cnss_pci_smmu_fault_handler(struct iommu_domain *domain,
 }
 
 
+#ifdef CONFIG_RENOIR_CNSS
+/* Do not publish pci_priv as an IRQ token until PCI, MHI and timers are ready. */
+int cnss_renoir_claim_fault(struct cnss_pci_data *pci_priv)
+{
+	int ret;
+
+	if (pci_priv->device_id != QCA6490_DEVICE_ID ||
+	    !pci_priv->iommu_domain || !pci_priv->smmu_s1_enable)
+		return -ENODEV;
+	ret = qcom_iommu_set_fault_handler_sync(pci_priv->iommu_domain,
+			cnss_pci_smmu_fault_handler, pci_priv);
+	if (!ret)
+		pci_priv->renoir_fault_owned = true;
+	return ret;
+}
+#else
 static
 void cnss_register_iommu_fault_handler(struct cnss_pci_data *pci_priv)
 {
 	qcom_iommu_set_fault_handler(pci_priv->iommu_domain,
 				     cnss_pci_smmu_fault_handler, pci_priv);
 }
+
+#endif
 
 int cnss_pci_get_iommu_addr(struct cnss_pci_data *pci_priv,
 			    struct device_node *iommu_group_node)
@@ -646,8 +664,10 @@ static int cnss_pci_init_smmuv3(struct cnss_pci_data *pci_priv)
 		return -ENODEV;
 	}
 
+#ifndef CONFIG_RENOIR_CNSS
 	cnss_register_iommu_fault_handler(pci_priv);
 	cnss_register_iommu_fault_handler_irq(pci_priv);
+#endif
 
 	ret = cnss_pci_get_iommu_addr(pci_priv, NULL);
 	if (ret) {
@@ -688,8 +708,10 @@ int cnss_pci_init_smmu(struct cnss_pci_data *pci_priv)
 	if (!ret && !strcmp("fastmap", iommu_dma_type)) {
 		cnss_pr_dbg("Enabling SMMU S1 stage\n");
 		pci_priv->smmu_s1_enable = true;
+#ifndef CONFIG_RENOIR_CNSS
 		cnss_register_iommu_fault_handler(pci_priv);
 		cnss_register_iommu_fault_handler_irq(pci_priv);
+#endif
 	}
 
 	ret = cnss_pci_get_iommu_addr(pci_priv, of_node);

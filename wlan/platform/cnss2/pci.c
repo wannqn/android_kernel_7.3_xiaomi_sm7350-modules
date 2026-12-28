@@ -1316,6 +1316,14 @@ void cnss_register_iommu_fault_handler_irq(struct cnss_pci_data *pci_priv)
 static inline
 void cnss_unregister_iommu_fault_handler(struct cnss_pci_data *pci_priv)
 {
+#ifdef CONFIG_RENOIR_CNSS
+	if (pci_priv->renoir_fault_owned) {
+		/* The provider drains both hard and threaded IRQ users of our token. */
+		WARN_ON(qcom_iommu_set_fault_handler_sync(pci_priv->iommu_domain,
+							  NULL, pci_priv));
+		pci_priv->renoir_fault_owned = false;
+	}
+#endif
 }
 
 int cnss_pci_check_link_status(struct cnss_pci_data *pci_priv)
@@ -9296,6 +9304,18 @@ static int cnss_pci_probe(struct pci_dev *pci_dev,
 		goto unreg_mhi;
 	}
 
+#ifdef CONFIG_RENOIR_CNSS
+	ret = cnss_renoir_claim_fault(pci_priv);
+	if (ret) {
+		cnss_pr_err("Cannot register Renoir SMMU fault owner: %d\n", ret);
+		if (pci_dev->device == QCA6490_DEVICE_ID) {
+			cnss_pci_wake_gpio_deinit(pci_priv);
+			cnss_timer_delete(&pci_priv->boot_debug_timer);
+			cnss_del_rddm_timer(pci_priv);
+		}
+		goto unreg_mhi;
+	}
+#endif
 	cnss_pci_init_warm_reset_params(pci_priv);
 	cnss_pci_config_regs(pci_priv);
 	if (EMULATION_HW)
@@ -9336,6 +9356,7 @@ static void cnss_pci_remove(struct pci_dev *pci_dev)
 	struct cnss_plat_data *plat_priv =
 		cnss_bus_dev_to_plat_priv(&pci_dev->dev);
 
+	cnss_unregister_iommu_fault_handler(pci_priv);
 	clear_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state);
 	cnss_pci_unregister_driver_hdlr(pci_priv);
 	cnss_pci_free_aux_mem(pci_priv);

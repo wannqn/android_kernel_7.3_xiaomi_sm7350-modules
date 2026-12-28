@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Shima host-side clock resource manager, not the VM backend or test modules.
+ccflags-y += -I$(src)/driver/src -I$(src)/config -DCONFIG_MSM_MMRM=1
+obj-m += msm-mmrm.o
+msm-mmrm-y := $(addprefix driver/src/,mmrm_clk_rsrc_mgr.o mmrm_clk_rsrc_mgr_sw.o mmrm_debug.o mmrm_internal.o mmrm_res_parse.o msm_mmrm.o)

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Renoir vendor clients require this driver and endpoint naming, not upstream rpmsg/fastrpc.
+ccflags-y += -I$(src)/include -DCONFIG_MSM_ADSPRPC_MODULE=1
+obj-m += frpc-adsprpc.o
+frpc-adsprpc-y := adsprpc.o adsprpc_compat.o adsprpc_rpmsg.o

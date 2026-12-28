@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Qualcomm Renoir/Shima: do not substitute similarly-named Redwood drivers.
+# A single invocation keeps the inter-module exported-symbol paths coherent.
+ccflags-y += -I$(src)/hwid/include -I$(src)/touch-drivers -I$(src)/touch-drivers/xiaomi
+ccflags-y += -I$(src)/../display-drivers/include -I$(src)/../display-drivers/include/linux
+ccflags-y += -I$(src)/touch-drivers/focaltech_3658u
+subdir-ccflags-y += -I$(src)/hwid/include -I$(src)/touch-drivers -I$(src)/touch-drivers/xiaomi
+obj-m += hwid.o ir-spi.o renoir_ion.o renoir_subsystem_loader.o fpc1020_tee.o mi_thermal_interface.o
+obj-m += xiaomi_touch.o focaltech_touch.o goodix_core.o goodix_ts_gesture.o goodix_ts_tools.o
+hwid-y := hwid/hwid.o
+ir-spi-y := ir-spi/ir-spi.o
+renoir_ion-y := renoir-ion/renoir_ion.o
+renoir_subsystem_loader-y := renoir-subsystem-loader/renoir_subsystem_loader.o
+fpc1020_tee-y := renoir-fingerprint/fpc1020_tee.o
+mi_thermal_interface-y := renoir-thermal/mi_thermal_interface.o
+xiaomi_touch-y := touch-drivers/xiaomi/xiaomi_touch.o
+ft := touch-drivers/focaltech_3658u
+focaltech_touch-y := $(addprefix $(ft)/,focaltech_core.o focaltech_esdcheck.o focaltech_ex_fun.o focaltech_ex_mode.o focaltech_flash.o focaltech_flash/focaltech_upgrade_ft3658u.o focaltech_gesture.o focaltech_point_report_check.o focaltech_spi.o focaltech_test/focaltech_test.o focaltech_test/focaltech_test_ini.o focaltech_test/supported_ic/focaltech_test_ft3658u.o)
+gx := touch-drivers/gt9897t
+goodix_core-y := $(addprefix $(gx)/,goodix_brl_fwupdate.o goodix_brl_hw.o goodix_brl_spi.o goodix_cfg_bin.o goodix_ts_core.o goodix_ts_test.o goodix_ts_utils.o)
+goodix_ts_gesture-y := $(gx)/goodix_ts_gesture.o
+goodix_ts_tools-y := $(gx)/goodix_ts_tools.o
+goodix-defines := -DCONFIG_TOUCHSCREEN_QGKI_GOODIX -DCONFIG_TOUCHSCREEN_GOODIX_TS_GESTURE_MODULE -DCONFIG_TOUCHSCREEN_GOODIX_TS_TOOLS_MODULE
+$(foreach o,$(goodix_core-y) $(goodix_ts_gesture-y) $(goodix_ts_tools-y),$(eval CFLAGS_$(o) += $(goodix-defines)))

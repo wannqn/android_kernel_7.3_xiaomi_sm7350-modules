@@ -875,6 +875,24 @@ static char *cnss_bdf_type_to_str(enum cnss_bdf_type bdf_type)
 	}
 }
 
+#ifdef CONFIG_XIAOMI_WLAN_HWID
+#include <linux/hwid.h>
+/* The K9 RF boards use different calibration files; keep DT override first. */
+static const char *cnss_renoir_bdf_name(void)
+{
+	if (get_hw_version_platform() != HARDWARE_PROJECT_K9)
+		return NULL;
+	switch (get_hw_country_version()) {
+	case CountryGlobal:
+		return "bd_k9gl.elf";
+	case CountryJapan:
+		return "bd_k9jp.elf";
+	default:
+		return "bd_k9.elf";
+	}
+}
+#endif
+
 static int cnss_get_bdf_file_name(struct cnss_plat_data *plat_priv,
 				  u32 bdf_type, char *filename,
 				  u32 filename_len)
@@ -885,12 +903,19 @@ static int cnss_get_bdf_file_name(struct cnss_plat_data *plat_priv,
 	switch (bdf_type) {
 	case CNSS_BDF_ELF:
 		if (plat_priv->bdfname_dt[0] != 0) {
-			snprintf(filename_tmp, filename_len,
-				 plat_priv->bdfname_dt);
+			strscpy(filename_tmp, plat_priv->bdfname_dt, sizeof(filename_tmp));
 			cnss_pr_dbg("filename_tmp:%s len:%d\n",
 				    filename_tmp, filename_len);
 		/* Board ID will be equal or less than 0xFF in GF mask case */
 		} else if (plat_priv->board_info.board_id == 0xFF) {
+#ifdef CONFIG_XIAOMI_WLAN_HWID
+			const char *k9 = cnss_renoir_bdf_name();
+
+			if (k9) {
+				strscpy(filename_tmp, k9, sizeof(filename_tmp));
+				break;
+			}
+#endif
 			if (plat_priv->chip_info.chip_id & CHIP_ID_GF_MASK)
 				snprintf(filename_tmp, filename_len,
 					 ELF_BDF_FILE_NAME_GF);

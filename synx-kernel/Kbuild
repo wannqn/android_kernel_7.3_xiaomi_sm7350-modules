@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+ccflags-y += -I$(src)/msm/synx -I$(src)/include/uapi/synx -I$(src)/include/uapi/synx/media -DTARGET_SYNX_ENABLE
+obj-m += synx-driver.o
+synx-driver-y := $(addprefix msm/synx/,synx.o synx_util.o synx_debugfs.o)
