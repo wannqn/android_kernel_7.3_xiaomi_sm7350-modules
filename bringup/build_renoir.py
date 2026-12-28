@@ -8,7 +8,7 @@ V=Path(__file__).resolve().parents[1]; T=V.parent
 K=Path(os.environ.get('KERNEL',T/'kernel')).resolve()
 O=Path(os.environ.get('OUT',T/'build-integration/out')).resolve()
 W=Path(os.environ.get('VENDOR_OUT',T/'build-integration/vendor-out')).resolve()
-G=['mm','display','gpu','secure','audio','tfa','board','data','data-ext','bluetooth','fm','nfc','synx','camera','wlan-platform','wlan','video','fastrpc','mmrm','cvp']
+G=['mm','secure','mmrm','display','gpu','audio','tfa','board','data','data-ext','bluetooth','fm','nfc','synx','camera','wlan-platform','wlan','video','fastrpc','cvp']
 def fail(t):raise SystemExit(t)
 def sha(p):
  h=hashlib.sha256()
@@ -84,7 +84,7 @@ def stage(g):
   settings=['CONFIG_ARCH_SHIMA=y','SOCINCLUDE='+hc]
   if g=='display':settings+=['CONFIG_DRM_MSM=m','DISPLAY_ROOT='+str(p)]
   else:settings+=['KGSL_PATH='+str(p),'KCFLAGS=-I'+str(K/'drivers/devfreq')+' '+hc]
-  make(p,['msm_drm' if g=='display' else 'msm_kgsl'],settings,['mm-drivers/msm_ext_display'])
+  make(p,['msm_drm' if g=='display' else 'msm_kgsl'],settings,['mm-drivers/msm_ext_display','securemsm-kernel','mmrm-driver'])
  elif g=='secure':
   p=copy('securemsm-kernel','securemsm-kernel')
   make(p,['qseecom_dlkm','smcinvoke_dlkm','qcedev-mod_dlkm','qce50_dlkm','qcrypto-msm_dlkm','tz_log_dlkm','hdcp_qseecom_dlkm','qrng_dlkm'],['SSG_MODULE_ROOT='+str(p),'CONFIG_ARCH_LAHAINA=y','CONFIG_DISABLE_TEST_MODULES=y','CONFIG_QTI_SMMU_PROXY=n','CONFIG_QSEECOM=m'])
