@@ -52,6 +52,7 @@
 #include <linux/pm_wakeup.h>
 
 #include "msm_drv.h"
+#include "renoir_display_graph.h"
 #include "msm_gem.h"
 #include "msm_kms.h"
 #include "msm_mmu.h"
@@ -2213,12 +2214,24 @@ static int add_display_components(struct device *dev,
 		struct device_node *np = dev->of_node;
 		unsigned int i;
 
-		for (i = 0; ; i++) {
+		/* Renoir uses the same ordered five connectors as
+		 * the board fix 837ef4a3; this does not mutate the OF tree.
+		 * The other two do not belong to the internal display.
+		 */
+		if (!renoir_display_node_is(np, RENOIR_GRAPH_MDP) ||
+		    !renoir_graph_routes(np, "connectors", renoir_graph_connectors,
+				 ARRAY_SIZE(renoir_graph_connectors)))
+			return -EINVAL;
+		for (i = 0; i < ARRAY_SIZE(renoir_graph_connectors); i++) {
+			if (!renoir_display_connector_keep(i))
+				continue;
 			node = of_parse_phandle(np, "connectors", i);
-			if (!node)
-				break;
-
-			component_match_add(dev, matchptr, compare_of, node);
+			if (!renoir_display_node_is(node, renoir_graph_connectors[i])) {
+				of_node_put(node);
+				return -EINVAL;
+			}
+			drm_of_component_match_add(dev, matchptr, compare_of, node);
+			of_node_put(node);
 		}
 
 		return 0;
@@ -2472,6 +2485,12 @@ static int msm_pdev_probe(struct platform_device *pdev)
 	int ret;
 	struct component_match *match = NULL;
 
+	if (!renoir_display_node_is(pdev->dev.of_node, RENOIR_GRAPH_MDP))
+		return -ENODEV;
+	if (get_mdp_ver(pdev) != KMS_SDE ||
+	    !renoir_graph_routes(pdev->dev.of_node, "connectors", renoir_graph_connectors,
+			  ARRAY_SIZE(renoir_graph_connectors)))
+		return -EINVAL;
 	ret = msm_drm_component_dependency_check(&pdev->dev);
 	if (ret)
 		return ret;
@@ -2542,9 +2561,18 @@ static struct platform_driver msm_platform_driver = {
 
 static int __init msm_drm_register(void)
 {
+	int rc;
 	if (!modeset)
 		return -EINVAL;
 
+	/* Pure OF reads only. Verify the actual boot-selected panel and Renoir
+	 * hardware graph together, before registering or touching resources.
+	 */
+	rc = dsi_display_validate_renoir_params();
+	if (rc) {
+		pr_err("renoir-display: strict selected-panel/board gate rejected (%d)\n", rc);
+		return rc;
+	}
 	DBG("init");
 	msm_lsr_init();
 	sde_rsc_rpmh_register();

@@ -3821,6 +3821,57 @@ static void dsi_panel_parse_dsc_rc_rows(struct drm_dsc_config *dsc,
 	}
 }
 
+/*
+ * Renoir K9 panels were validated with a distinct DSC 1.1/SCR0 10bpc,
+ * 8bpp rate-control row. Stock firmware identifies all five variants
+ * with this exact timing-node ID and uses 1080x12 slices at 60/90Hz.
+ * Keep the generic table unchanged for every other panel/DSC ratio.
+ * The config below is consumed both by the wire PPS and SDE DSC RC
+ * register programming; no independent hardware or packet override.
+ */
+static void dsi_panel_apply_renoir_k9_dsc_row(struct drm_dsc_config *dsc,
+				struct dsi_parser_utils *utils,
+				u8 scr_rev, u32 refresh_rate)
+{
+	const char *max_name = "qcom,mdss-dsc-rc-range-max-qp";
+	u32 max_qp[DSC_NUM_BUF_RANGES];
+	u64 panel_id;
+	int len = 0, i;
+
+	if (!dsc || !utils || !utils->read_u64 || !utils->get_property ||
+	    utils->read_u64(utils->data, "mi,mdss-dsc-panel-id", &panel_id) ||
+	    panel_id != 0x00004b3900360200ULL ||
+	    scr_rev != 0 || dsc->dsc_version_major != 1 ||
+	    dsc->dsc_version_minor != 1 || dsc->bits_per_component != 10 ||
+	    dsc->bits_per_pixel != (8 << 4) || dsc->native_422 ||
+	    dsc->native_420 || dsc->simple_422 ||
+	    dsc->pic_width != 1080 || dsc->pic_height != 2400 ||
+	    dsc->slice_width != 1080 || dsc->slice_height != 12 ||
+	    dsc->slice_count != 1 || (refresh_rate != 60 && refresh_rate != 90))
+		return;
+
+	/* A validated explicit row is authoritative for this exact ID only.
+	 * Never replace a malformed explicit property with a guessed row. */
+	if (utils->get_property(utils->data, max_name, &len)) {
+		if (len != DSC_NUM_BUF_RANGES * sizeof(u32) ||
+		    !dsi_panel_read_dsc_rc_row(utils, max_name, max_qp, 0, 31))
+			return;
+		for (i = 0; i < DSC_NUM_BUF_RANGES; i++)
+			if (max_qp[i] < dsc->rc_range_params[i].range_min_qp)
+				return;
+		for (i = 0; i < DSC_NUM_BUF_RANGES; i++)
+			dsc->rc_range_params[i].range_max_qp = max_qp[i];
+		return;
+	}
+
+	/* The stock K9 row differs only at index zero: 4 -> 8.
+	 * If the generic default is ever revised, do not clobber it. */
+	if (dsc->rc_range_params[0].range_max_qp != 4 ||
+	    dsc->rc_range_params[0].range_min_qp > 8)
+		return;
+	dsc->rc_range_params[0].range_max_qp = 8;
+}
+
 static int dsi_panel_parse_dsc_params(struct dsi_display_mode *mode,
 				struct dsi_parser_utils *utils)
 {
@@ -3984,6 +4035,8 @@ static int dsi_panel_parse_dsc_params(struct dsi_display_mode *mode,
 	}
 
 	dsi_panel_parse_dsc_rc_rows(&priv_info->dsc.config, utils);
+	dsi_panel_apply_renoir_k9_dsc_row(&priv_info->dsc.config, utils,
+			priv_info->dsc.scr_rev, mode->timing.refresh_rate);
 
 	priv_info->dsc.rc_override_v1 = utils->read_bool(utils->data,
 		"qcom,mdss-dsc-rc-override_v1");

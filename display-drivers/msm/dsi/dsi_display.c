@@ -14,6 +14,7 @@
 #include <linux/pinctrl/qcom-pinctrl.h>
 
 #include "msm_drv.h"
+#include "../renoir_display_graph.h"
 #include "hfi_msm_drv.h"
 #include "sde_connector.h"
 #include "hfi_connector.h"
@@ -4800,22 +4801,22 @@ end:
 static bool dsi_display_validate_res(struct dsi_display *display)
 {
 	struct device_node *of_node = display->pdev->dev.of_node;
-	struct of_phandle_iterator it;
 	bool ctrl_avail = false;
 	bool phy_avail = false;
+	struct device_node *ctrl0, *phy0;
 
-	/*
-	 * At least if one of the controller or PHY is present or has been probed, the
-	 * dsi_display_dev_probe can pass this check.  Exact ctrl and PHY match will be
-	 * done after the DT is parsed.
-	 */
-	of_phandle_iterator_init(&it, of_node, "qcom,dsi-ctrl", NULL, 0);
-	while (of_phandle_iterator_next(&it) == 0)
-		ctrl_avail |= dsi_ctrl_check_resource(it.node);
+	/* Require the two exact providers used by the selected K9 panel. */
 
-	of_phandle_iterator_init(&it, of_node, "qcom,dsi-phy", NULL, 0);
-	while (of_phandle_iterator_next(&it) == 0)
-		phy_avail |= dsi_phy_check_resource(it.node);
+	if (!renoir_display_node_is(of_node, RENOIR_GRAPH_PRIMARY))
+		return false;
+	ctrl0 = of_parse_phandle(of_node, "qcom,dsi-ctrl", 0);
+	phy0 = of_parse_phandle(of_node, "qcom,dsi-phy", 0);
+	if (renoir_display_node_is(ctrl0, RENOIR_GRAPH_CTRL0))
+		ctrl_avail = dsi_ctrl_check_resource(ctrl0);
+	if (renoir_display_node_is(phy0, RENOIR_GRAPH_PHY0))
+		phy_avail = dsi_phy_check_resource(phy0);
+	of_node_put(phy0);
+	of_node_put(ctrl0);
 
 	return (ctrl_avail & phy_avail);
 }
@@ -4838,6 +4839,9 @@ static int dsi_display_parse_dt(struct dsi_display *display)
 	struct device_node *of_node = display->pdev->dev.of_node;
 	char *dsi_ctrl_name, *dsi_phy_name;
 
+	if (!renoir_display_node_is(of_node, RENOIR_GRAPH_PRIMARY) ||
+	    display->fw || renoir_display_panel_validate(display->panel_node))
+		return -EINVAL;
 	if (!strcmp(display->display_type, "primary")) {
 		dsi_ctrl_name = "qcom,dsi-ctrl-num";
 		dsi_phy_name = "qcom,dsi-phy-num";
@@ -4850,6 +4854,8 @@ static int dsi_display_parse_dt(struct dsi_display *display)
 					dsi_ctrl_name);
 	phy_count = dsi_display_get_phandle_count(display, dsi_phy_name);
 
+	if (display->ctrl_count != 1 || phy_count != 1)
+		return -EINVAL;
 	DSI_DEBUG("ctrl count=%d, phy count=%d\n",
 			display->ctrl_count, phy_count);
 
@@ -4878,12 +4884,17 @@ static int dsi_display_parse_dt(struct dsi_display *display)
 			display->ctrl_count, i);
 		ctrl->ctrl_of_node = of_parse_phandle(of_node,
 				"qcom,dsi-ctrl", index);
-		of_node_put(ctrl->ctrl_of_node);
-
 		index = dsi_display_get_phandle_index(display, dsi_phy_name,
 			display->ctrl_count, i);
 		ctrl->phy_of_node = of_parse_phandle(of_node,
 				"qcom,dsi-phy", index);
+		if (!renoir_display_node_is(ctrl->ctrl_of_node, RENOIR_GRAPH_CTRL0) ||
+		    !renoir_display_node_is(ctrl->phy_of_node, RENOIR_GRAPH_PHY0)) {
+			of_node_put(ctrl->ctrl_of_node);
+			of_node_put(ctrl->phy_of_node);
+			return -EINVAL;
+		}
+		of_node_put(ctrl->ctrl_of_node);
 		of_node_put(ctrl->phy_of_node);
 	}
 
@@ -6577,7 +6588,8 @@ static int dsi_display_get_display_node_count(struct dsi_display *display)
 	struct device_node *dsi_display;
 
 	for_each_compatible_node(dsi_display, NULL, "qcom,dsi-display") {
-		if (!of_device_is_available(dsi_display))
+		if (!of_device_is_available(dsi_display) ||
+		    !renoir_display_node_is(dsi_display, RENOIR_GRAPH_PRIMARY))
 			continue;
 		dsi_display_node_count++;
 	}
@@ -7007,6 +7019,12 @@ static int dsi_display_prepare_dt_parser(struct dsi_display *display)
 	bool prim = !strcmp(display->display_type, "primary");
 	int rc = 0;
 
+	if (!boot_disp->boot_disp_en ||
+	    !renoir_display_node_is(node, RENOIR_GRAPH_PRIMARY)) {
+		pr_err("renoir-display: explicit K9 selection or primary route missing at probe\n");
+		return -EINVAL;
+	}
+
 	if (boot_disp->boot_disp_en) {
 		if (!strcmp(boot_disp->name, "qcom,dsi_prop")) {
 			/* use DSI firmware instead of device tree */
@@ -7042,6 +7060,10 @@ static int dsi_display_prepare_dt_parser(struct dsi_display *display)
 			DSI_INFO("%s default panel not found\n", display->display_type);
 	}
 
+	if (display->fw || renoir_display_panel_validate(panel_node)) {
+		of_node_put(panel_node);
+		return -EINVAL;
+	}
 	display->panel_node = panel_node;
 	if (panel_node)
 		display->name = panel_node->name;
@@ -7138,6 +7160,11 @@ int dsi_display_dev_probe(struct platform_device *pdev)
 		goto end;
 	}
 
+	/* The installed 6.12 DT still enumerates the second logical display.
+	 * Do not probe it or vote its hardware for this Renoir-only test.
+	 */
+	if (!renoir_display_node_is(pdev->dev.of_node, RENOIR_GRAPH_PRIMARY))
+		return -ENODEV;
 	display = devm_kzalloc(&pdev->dev, sizeof(*display), GFP_KERNEL);
 	if (!display) {
 		rc = -ENOMEM;
@@ -10919,6 +10946,69 @@ int dsi_display_ctl_post_transition(void *display)
 	dsi_clk_mgr_detach_framework(disp->clk_mngr, disp->ctrl->ctrl->disp_op);
 
 	return 0;
+}
+
+/* Validate the bootloader panel selection grammar: the actual bootloader
+ * name followed by ':', optional config and/or timing, each at most once.
+ * Native parser is retained; do not infer a panel or invent an override.
+ */
+static bool __init renoir_display_panel_suffix(const char *str)
+{
+	const char *p = strchr(str, ':');
+	bool config = false, timing = false;
+
+	if (!p)
+		return false;
+	if (!p[1])
+		return true;
+	while (*p) {
+		unsigned int n = 0;
+
+		if (*p++ != ':')
+			return false;
+		if (!strncmp(p, "config", 6) && !config) {
+			config = true;
+			p += 6;
+		} else if (!strncmp(p, "timing", 6) && !timing) {
+			timing = true;
+			p += 6;
+		} else {
+			return false;
+		}
+		if (*p < '0' || *p > '9')
+			return false;
+		do {
+			n = 10 * n + (*p++ - '0');
+			if (n > 255)
+				return false;
+		} while (*p >= '0' && *p <= '9');
+	}
+	return true;
+}
+
+int __init dsi_display_validate_renoir_params(void)
+{
+	struct device_node *panel;
+	int rc;
+
+	if (!dsi_display_primary[0] || dsi_display_secondary[0] ||
+	    !renoir_display_panel_suffix(dsi_display_primary)) {
+		pr_err("renoir-display: missing primary parameter, nonempty secondary, or invalid K9 suffix\n");
+		return -EINVAL;
+	}
+	dsi_display_parse_boot_display_selection();
+	if (!boot_displays[DSI_PRIMARY].boot_disp_en) {
+		pr_err("renoir-display: native parser did not select primary boot panel\n");
+		return -EINVAL;
+	}
+	panel = of_find_node_by_name(NULL, boot_displays[DSI_PRIMARY].name);
+	if (!panel) {
+		pr_err("renoir-display: bootloader-selected K9 leaf not found in live DT\n");
+		return -ENODEV;
+	}
+	rc = renoir_display_graph_validate(panel);
+	of_node_put(panel);
+	return rc;
 }
 
 void __init dsi_display_register(void)

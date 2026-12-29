@@ -1797,6 +1797,7 @@ static inline void msm_perf_debugfs_cleanup(struct msm_drm_private *priv) {}
 #endif /* CONFIG_DEBUG_FS */
 
 #if IS_ENABLED(CONFIG_DRM_MSM_DSI)
+int __init dsi_display_validate_renoir_params(void);
 void __init dsi_display_register(void);
 void __exit dsi_display_unregister(void);
 #else
