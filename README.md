@@ -38,10 +38,13 @@ bash modules/bringup/build-renoir73.sh
 ```
 
 In the local port workspace the build environment helper may be sourced
-first to select the pinned toolchain. A build outside that workspace can
+first to select the pinned toolchain. Then explicitly select the clean
+`renoir-release-kernel` checkout and its `build-integration/release/out`
+output (the recipe also selects that checkout by default if present). A build outside that workspace can
 provide the same variables directly.
 
-The recipe refuses a different kernel ABI, wrong architecture, stale
+The recipe checks the prepared output source symlink and release Git stamp,
+then refuses a different kernel ABI, wrong architecture, stale
 published output directory or unresolved symbols. A full build writes a
 new `dist/manifest.json` and its unsigned vendor modules. A subset build
 never claims to be a complete release. Build output is separate from the

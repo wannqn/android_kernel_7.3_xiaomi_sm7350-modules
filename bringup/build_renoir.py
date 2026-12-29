@@ -5,7 +5,8 @@ No device, network, installer, root module, or packaging actions. Select groups 
 import argparse, fcntl, hashlib, json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 V=Path(__file__).resolve().parents[1]; T=V.parent
-K=Path(os.environ.get('KERNEL',T/'kernel')).resolve()
+default_kernel=T/'renoir-release-kernel' if (T/'renoir-release-kernel/Makefile').is_file() else T/'kernel'
+K=Path(os.environ.get('KERNEL',default_kernel)).resolve()
 O=Path(os.environ.get('OUT',T/'build-integration/release/out')).resolve()
 W=Path(os.environ.get('VENDOR_OUT',T/'build-integration/release/vendor-out')).resolve()
 G=['mm','secure','mmrm','display','gpu','audio','tfa','board','data','data-ext','bluetooth','fm','nfc','synx','camera','wlan-platform','wlan','video','fastrpc','cvp']
@@ -151,10 +152,19 @@ def main():
  if 'CONFIG_MODVERSIONS=y' not in target_config:fail('expected target CONFIG_MODVERSIONS=y')
  release=(O/'include/config/kernel.release').read_text().strip()
  if not release.startswith('7.3.'):fail(f'wrong kernel release {release!r}')
+ if not (O/'source').is_symlink() or (O/'source').resolve()!=K:
+  fail('prepared OUT does not belong to selected KERNEL; configure the same source checkout first')
+ githead=subprocess.run(['git','-C',str(K),'rev-parse','HEAD'],capture_output=True,text=True)
+ if githead.returncode:fail('expected a Git kernel source checkout with a reproducible release stamp')
+ kernel_commit=githead.stdout.strip()
+ if not (len(kernel_commit)==40 and ('-g'+kernel_commit[:12]+'-') in release):
+  fail(f'prepared kernel release {release!r} does not match selected KERNEL commit {kernel_commit[:12]}')
+ if not objonly and subprocess.run(['git','-C',str(K),'diff','--quiet','HEAD','--']).returncode:
+  fail('release vendor build requires the clean kernel source used to prepare OUT')
  (W/'logs').mkdir(parents=True,exist_ok=True)
  lock=(W/'.renoir-lock').open('a');fcntl.flock(lock, fcntl.LOCK_EX)
  if not objonly:
-  fingerprint=sha(O/'.config')+' '+sha(O/'Module.symvers')+' '+release
+  fingerprint=sha(O/'.config')+' '+sha(O/'Module.symvers')+' '+release+' '+kernel_commit
   marker=W/'target-abi.txt'
   if marker.exists() and marker.read_text().strip()!=fingerprint:fail('staging cache belongs to a different target ABI, choose fresh VENDOR_OUT')
   marker.write_text(fingerprint+'\n')
@@ -174,9 +184,9 @@ def main():
  for n,p in sorted(built.items()):
   shutil.copy2(p,tmp/n)
   if sha(tmp/n)!=manifest[n]:fail(f'copy hash changed before publication: {n}')
- if (sha(O/'.config')+' '+sha(O/'Module.symvers')+' '+(O/'include/config/kernel.release').read_text().strip())!=fingerprint:
+ if (sha(O/'.config')+' '+sha(O/'Module.symvers')+' '+(O/'include/config/kernel.release').read_text().strip()+' '+subprocess.check_output(['git','-C',str(K),'rev-parse','HEAD'],text=True).strip())!=fingerprint:
   fail('kernel ABI changed during vendor build; nothing published')
- (tmp/'manifest.json').write_text(json.dumps({'release':release,'config_sha256':sha(O/'.config'),'symvers_sha256':sha(O/'Module.symvers'),'artifacts':manifest},indent=2)+'\n')
+ (tmp/'manifest.json').write_text(json.dumps({'release':release,'kernel_commit':kernel_commit,'config_sha256':sha(O/'.config'),'symvers_sha256':sha(O/'Module.symvers'),'artifacts':manifest},indent=2)+'\n')
  tmp.rename(dest)
  print(f'{len(manifest)} module identities verified. Verify device-specific load closure separately.')
 if __name__=='__main__':
