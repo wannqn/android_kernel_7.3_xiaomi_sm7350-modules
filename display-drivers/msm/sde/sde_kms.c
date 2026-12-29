@@ -1631,9 +1631,9 @@ static int sde_kms_vm_pre_release(struct sde_kms *sde_kms,
 
 	sde_kms_cancel_delayed_work(crtc);
 
-	kthread_flush_worker(&priv->event_thread[crtc->index].worker);
+	kthread_flush_worker(priv->event_thread[crtc->index].worker);
 	/* Flush pp_event thread queue for any pending events */
-	kthread_flush_worker(&priv->pp_event_worker);
+	kthread_flush_worker(priv->pp_event_worker);
 
 	/* disable SDE encoder irq's */
 	drm_for_each_encoder_mask(encoder, crtc->dev,
@@ -5346,9 +5346,9 @@ static void _sde_kms_pm_suspend_idle_helper(struct sde_kms *sde_kms,
 			continue;
 
 		crtc_id = drm_crtc_index(conn->state->crtc);
-		if (priv->disp_thread[crtc_id].thread)
+		if (priv->disp_thread[crtc_id].worker)
 			kthread_flush_worker(
-				&priv->disp_thread[crtc_id].worker);
+				priv->disp_thread[crtc_id].worker);
 
 		ret = sde_encoder_wait_for_event(conn->encoder,
 						MSM_ENC_TX_COMPLETE);
@@ -5357,11 +5357,11 @@ static void _sde_kms_pm_suspend_idle_helper(struct sde_kms *sde_kms,
 				"[conn: %d] wait for commit done returned %d\n",
 				conn->base.id, ret);
 		} else if (!ret) {
-			if (priv->event_thread[crtc_id].thread)
+			if (priv->event_thread[crtc_id].worker)
 				kthread_flush_worker(
-					&priv->event_thread[crtc_id].worker);
+					priv->event_thread[crtc_id].worker);
 			if (sde_enc)
-				kthread_mod_delayed_work(&priv->disp_thread[crtc_id].worker,
+				kthread_mod_delayed_work(priv->disp_thread[crtc_id].worker,
 					&sde_enc->delayed_off_work, 0);
 			else
 				sde_encoder_idle_request(conn->encoder);
@@ -6356,16 +6356,14 @@ static int sde_kms_pd_enable(struct generic_pm_domain *genpd)
 
 	SDE_DEBUG("\n");
 
-	rc = pm_runtime_get_sync(sde_kms->dev->dev);
+	rc = pm_runtime_resume_and_get(sde_kms->dev->dev);
 	if (rc < 0) {
-		pm_runtime_put_noidle(sde_kms->dev->dev);
 		dev_err(sde_kms->dev->dev, "PM runtime resume failed: %d\n", rc);
 		SDE_EVT32(rc, genpd->device_count,
 			atomic_read(&sde_kms->dev->dev->power.usage_count),
 			pm_runtime_suspended(sde_kms->dev->dev));
 		return rc;
 	}
-	rc = (rc > 0) ? 0 : rc;
 
 	SDE_EVT32(rc, genpd->device_count, atomic_read(&sde_kms->dev->dev->power.usage_count),
 		pm_runtime_suspended(sde_kms->dev->dev));

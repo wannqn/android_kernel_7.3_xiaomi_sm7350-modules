@@ -3594,7 +3594,7 @@ static void sde_crtc_frame_event_cb(void *data, u32 event, ktime_t ts)
 	fevent->ts = ts;
 	fevent->crtc = crtc;
 	fevent->connector = cb_data->connector;
-	kthread_queue_work(&priv->event_thread[crtc_id].worker, &fevent->work);
+	kthread_queue_work(priv->event_thread[crtc_id].worker, &fevent->work);
 }
 
 void sde_crtc_prepare_commit(struct drm_crtc *crtc,
@@ -3849,7 +3849,7 @@ static void sde_crtc_vblank_cb(void *data, ktime_t ts)
 
 	vevent->ts = ts;
 	vevent->crtc = crtc;
-	kthread_queue_work(&priv->event_thread[crtc_id].worker, &vevent->work);
+	kthread_queue_work(priv->event_thread[crtc_id].worker, &vevent->work);
 }
 
 static void _sde_crtc_retire_event(struct drm_connector *connector,
@@ -4872,9 +4872,11 @@ static struct dma_fence *_sde_plane_get_input_hw_fence(struct drm_plane *plane, 
 		} else if (test_bit(SYNX_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags)) {
 			input_hw_fence = fence;
 
+			rcu_read_lock();
 			SDE_DEBUG("input hwfence ctx:%llu seqno:%llu f:0x%lx timeline:%s\n",
 				fence->context, fence->seqno, fence->flags,
-				fence->ops->get_timeline_name(fence));
+				dma_fence_timeline_name(fence));
+			rcu_read_unlock();
 		}
 
 		SDE_EVT32_VERBOSE(DRMID(plane), fence->flags);
@@ -4994,9 +4996,11 @@ static void _crtc_check_hw_fence_is_waiting(struct drm_crtc *crtc, struct dma_fe
 			SDE_EVTLOG_L32(fence->context), SDE_EVTLOG_H32(fence->seqno),
 			SDE_EVTLOG_L32(fence->seqno), fence->flags, SDE_EVTLOG_FUNC_CASE2);
 
+		rcu_read_lock();
 		SDE_DEBUG("waiting hw-fence name:%s ctx:0x%llx seq:0x%llx status:%d flags:0x%lx\n",
-			fence->ops->get_driver_name(fence), fence->context, fence->seqno,
+			dma_fence_driver_name(fence), fence->context, fence->seqno,
 			dma_fence_get_status(fence), fence->flags);
+		rcu_read_unlock();
 	}
 }
 
@@ -6348,7 +6352,7 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 	if (is_vid && idle_time) {
 		struct msm_drm_private *priv = sde_kms->dev->dev_private;
 
-		kthread_queue_delayed_work(&priv->event_thread[crtc->index].worker,
+		kthread_queue_delayed_work(priv->event_thread[crtc->index].worker,
 				&sde_crtc->idle_notify_work, msecs_to_jiffies(idle_time));
 	}
 
@@ -6844,7 +6848,7 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
 	sde_cp_crtc_suspend(crtc);
 
 	mutex_unlock(&sde_crtc->crtc_lock);
-	kthread_flush_worker(&priv->event_thread[crtc->index].worker);
+	kthread_flush_worker(priv->event_thread[crtc->index].worker);
 	mutex_lock(&sde_crtc->crtc_lock);
 
 	kthread_cancel_delayed_work_sync(&sde_crtc->static_cache_read_work);
@@ -9783,7 +9787,7 @@ static int vblank_ctrl_queue_work(struct msm_drm_private *priv,
 	cur_work->crtc_id = crtc_id;
 	cur_work->enable = enable;
 	cur_work->priv = priv;
-	worker = &priv->event_thread[crtc_id].worker;
+	worker = priv->event_thread[crtc_id].worker;
 
 	kthread_queue_work(worker, &cur_work->work);
 	return 0;
@@ -9936,10 +9940,10 @@ int sde_crtc_event_queue(struct drm_crtc *crtc,
 	/* queue new event request */
 	kthread_init_work(&event->kt_work, _sde_crtc_event_cb);
 	if (color_processing_event)
-		kthread_queue_work(&priv->pp_event_worker,
+		kthread_queue_work(priv->pp_event_worker,
 			&event->kt_work);
 	else
-		kthread_queue_work(&priv->event_thread[crtc_id].worker,
+		kthread_queue_work(priv->event_thread[crtc_id].worker,
 			&event->kt_work);
 
 	return 0;
@@ -10107,7 +10111,7 @@ void sde_crtc_static_cache_read_kickoff(struct drm_crtc *crtc)
 	msecs_fps = DIV_ROUND_UP((1 * 1000), sde_crtc_get_fps_mode(crtc));
 
 	/* Kickoff transition to read state after next vblank */
-	kthread_queue_delayed_work(&disp_thread->worker,
+	kthread_queue_delayed_work(disp_thread->worker,
 			&sde_crtc->static_cache_read_work,
 			msecs_to_jiffies(msecs_fps));
 
