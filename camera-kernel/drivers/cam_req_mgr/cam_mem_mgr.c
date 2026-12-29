@@ -275,12 +275,12 @@ int cam_mem_get_io_buf(int32_t buf_handle, int32_t mmu_handle,
 
 	if (CAM_MEM_MGR_IS_SECURE_HDL(buf_handle))
 		rc = cam_smmu_get_stage2_iova(mmu_handle,
-			tbl.bufq[idx].fd,
+			tbl.bufq[idx].fd, tbl.bufq[idx].dma_buf,
 			iova_ptr,
 			len_ptr);
 	else
 		rc = cam_smmu_get_iova(mmu_handle,
-			tbl.bufq[idx].fd,
+			tbl.bufq[idx].fd, tbl.bufq[idx].dma_buf,
 			iova_ptr,
 			len_ptr);
 	if (rc) {
@@ -863,6 +863,19 @@ static int cam_mem_util_check_map_flags(struct cam_mem_mgr_map_cmd_v2 *cmd)
 	return 0;
 }
 
+static void cam_mem_util_rollback_hw_va(uint32_t flags, int32_t *mmu_hdls,
+	int32_t num_hdls, int fd, struct dma_buf *dmabuf,
+	enum cam_smmu_region_id region)
+{
+	int i;
+
+	for (i = num_hdls - 1; i >= 0; i--)
+		if (flags & CAM_MEM_FLAG_PROTECTED_MODE)
+			cam_smmu_unmap_stage2_iova(mmu_hdls[i], fd, dmabuf);
+		else
+			cam_smmu_unmap_user_iova(mmu_hdls[i], fd, dmabuf, region);
+}
+
 static int cam_mem_util_map_hw_va(uint32_t flags,
 	int32_t *mmu_hdls,
 	int32_t num_hdls,
@@ -928,14 +941,7 @@ static int cam_mem_util_map_hw_va(uint32_t flags,
 
 	return rc;
 multi_map_fail:
-	if (flags & CAM_MEM_FLAG_PROTECTED_MODE)
-		for (--i; i >= 0; i--)
-			cam_smmu_unmap_stage2_iova(mmu_hdls[i], fd);
-	else
-		for (--i; i >= 0; i--)
-			cam_smmu_unmap_user_iova(mmu_hdls[i],
-				fd,
-				CAM_SMMU_REGION_IO);
+	cam_mem_util_rollback_hw_va(flags, mmu_hdls, i, fd, dmabuf, region);
 	return rc;
 
 }
@@ -950,6 +956,8 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd_v2 *cmd)
 	size_t len;
 	uintptr_t kvaddr = 0;
 	size_t klen;
+	enum cam_smmu_region_id region = CAM_SMMU_REGION_IO;
+	bool hw_mapped = false;
 
 	if (!atomic_read(&cam_mem_mgr_state)) {
 		CAM_ERR(CAM_MEM, "failed. mem_mgr not initialized");
@@ -995,7 +1003,6 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd_v2 *cmd)
 		(cmd->flags & CAM_MEM_FLAG_HW_SHARED_ACCESS) ||
 		(cmd->flags & CAM_MEM_FLAG_PROTECTED_MODE)) {
 
-		enum cam_smmu_region_id region;
 
 		if (cmd->flags & CAM_MEM_FLAG_HW_READ_WRITE)
 			region = CAM_SMMU_REGION_IO;
@@ -1029,6 +1036,7 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd_v2 *cmd)
 			}
 			goto map_hw_fail;
 		}
+		hw_mapped = true;
 	}
 
 	mutex_lock(&tbl.bufq[idx].q_lock);
@@ -1082,6 +1090,9 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd_v2 *cmd)
 
 map_kernel_fail:
 	mutex_unlock(&tbl.bufq[idx].q_lock);
+	if (hw_mapped)
+		cam_mem_util_rollback_hw_va(cmd->flags, cmd->mmu_hdls,
+			cmd->num_hdl, fd, dmabuf, region);
 map_hw_fail:
 	cam_mem_put_slot(idx);
 slot_fail:
@@ -1089,14 +1100,14 @@ slot_fail:
 	return rc;
 }
 
-static bool cam_mem_util_is_map_internal(int32_t fd)
+static bool cam_mem_util_is_map_internal(int32_t fd, struct dma_buf *dmabuf)
 {
 	uint32_t i;
 	bool is_internal = false;
 
 	mutex_lock(&tbl.m_lock);
 	for_each_set_bit(i, tbl.bitmap, tbl.bits) {
-		if (tbl.bufq[i].fd == fd) {
+		if (tbl.bufq[i].fd == fd && tbl.bufq[i].dma_buf == dmabuf) {
 			is_internal = tbl.bufq[i].is_internal;
 			break;
 		}
@@ -1143,7 +1154,7 @@ int cam_mem_mgr_map(struct cam_mem_mgr_map_cmd_v2 *cmd)
 		return -EINVAL;
 	}
 
-	is_internal = cam_mem_util_is_map_internal(cmd->fd);
+	is_internal = cam_mem_util_is_map_internal(cmd->fd, dmabuf);
 
 	idx = cam_mem_get_slot();
 	if (idx < 0) {
@@ -1256,7 +1267,7 @@ static int cam_mem_util_unmap_hw_va(int32_t idx,
 
 	if (flags & CAM_MEM_FLAG_PROTECTED_MODE) {
 		for (i = 0; i < num_hdls; i++) {
-			rc = cam_smmu_unmap_stage2_iova(mmu_hdls[i], fd);
+			rc = cam_smmu_unmap_stage2_iova(mmu_hdls[i], fd, tbl.bufq[idx].dma_buf);
 			if (rc < 0) {
 				CAM_ERR(CAM_MEM,
 					"Failed in secure unmap, i=%d, fd=%d, mmu_hdl=%d, rc=%d",
@@ -1268,7 +1279,7 @@ static int cam_mem_util_unmap_hw_va(int32_t idx,
 		for (i = 0; i < num_hdls; i++) {
 			if (client == CAM_SMMU_MAPPING_USER) {
 				rc = cam_smmu_unmap_user_iova(mmu_hdls[i],
-					fd, region);
+					fd, tbl.bufq[idx].dma_buf, region);
 			} else if (client == CAM_SMMU_MAPPING_KERNEL) {
 				rc = cam_smmu_unmap_kernel_iova(mmu_hdls[i],
 					tbl.bufq[idx].dma_buf, region);

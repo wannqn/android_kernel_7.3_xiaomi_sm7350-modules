@@ -242,13 +242,13 @@ static int cam_smmu_create_add_handle_in_table(char *name,
 	int *hdl);
 
 static struct cam_dma_buff_info *cam_smmu_find_mapping_by_ion_index(int idx,
-	int ion_fd);
+	int ion_fd, struct dma_buf *dmabuf);
 
 static struct cam_dma_buff_info *cam_smmu_find_mapping_by_dma_buf(int idx,
 	struct dma_buf *buf);
 
 static struct cam_sec_buff_info *cam_smmu_find_mapping_by_sec_buf_idx(int idx,
-	int ion_fd);
+	int ion_fd, struct dma_buf *dmabuf);
 
 static int cam_smmu_init_scratch_map(struct scratch_mapping *scratch_map,
 	dma_addr_t base, size_t size,
@@ -282,6 +282,8 @@ static int cam_smmu_alloc_scratch_buffer_add_to_list(int idx,
 
 static int cam_smmu_unmap_buf_and_remove_from_list(
 	struct cam_dma_buff_info *mapping_info, int idx);
+static int cam_smmu_secure_unmap_buf_and_remove_from_list(
+	struct cam_sec_buff_info *mapping_info, int idx);
 
 static int cam_smmu_free_scratch_buffer_remove_from_list(
 	struct cam_dma_buff_info *mapping_info,
@@ -1155,7 +1157,7 @@ static struct cam_dma_buff_info *cam_smmu_find_mapping_by_virt_address(int idx,
 }
 
 static struct cam_dma_buff_info *cam_smmu_find_mapping_by_ion_index(int idx,
-	int ion_fd)
+	int ion_fd, struct dma_buf *dmabuf)
 {
 	struct cam_dma_buff_info *mapping;
 
@@ -1167,7 +1169,7 @@ static struct cam_dma_buff_info *cam_smmu_find_mapping_by_ion_index(int idx,
 	list_for_each_entry(mapping,
 			&iommu_cb_set.cb_info[idx].smmu_buf_list,
 			list) {
-		if (mapping->ion_fd == ion_fd) {
+		if (dmabuf && mapping->ion_fd == ion_fd && mapping->buf == dmabuf) {
 			CAM_DBG(CAM_SMMU, "find ion_fd %d", ion_fd);
 			return mapping;
 		}
@@ -1203,13 +1205,13 @@ static struct cam_dma_buff_info *cam_smmu_find_mapping_by_dma_buf(int idx,
 }
 
 static struct cam_sec_buff_info *cam_smmu_find_mapping_by_sec_buf_idx(int idx,
-	int ion_fd)
+	int ion_fd, struct dma_buf *dmabuf)
 {
 	struct cam_sec_buff_info *mapping;
 
 	list_for_each_entry(mapping, &iommu_cb_set.cb_info[idx].smmu_buf_list,
 		list) {
-		if (mapping->ion_fd == ion_fd) {
+		if (dmabuf && mapping->ion_fd == ion_fd && mapping->buf == dmabuf) {
 			CAM_DBG(CAM_SMMU, "find ion_fd %d", ion_fd);
 			return mapping;
 		}
@@ -1221,8 +1223,18 @@ static struct cam_sec_buff_info *cam_smmu_find_mapping_by_sec_buf_idx(int idx,
 
 static void cam_smmu_clean_user_buffer_list(int idx)
 {
+	struct cam_context_bank_info *cb = &iommu_cb_set.cb_info[idx];
 	int ret;
 	struct cam_dma_buff_info *mapping_info, *temp;
+
+	if (cb->is_secure) {
+		struct cam_sec_buff_info *mapping, *next;
+
+		list_for_each_entry_safe(mapping, next, &cb->smmu_buf_list, list)
+			if (cam_smmu_secure_unmap_buf_and_remove_from_list(mapping, idx))
+				CAM_ERR(CAM_SMMU, "Secure buffer cleanup failed");
+		return;
+	}
 
 	list_for_each_entry_safe(mapping_info, temp,
 			&iommu_cb_set.cb_info[idx].smmu_buf_list, list) {
@@ -1764,43 +1776,50 @@ static int cam_smmu_map_to_pool(struct iommu_domain *domain,
 				int prot, dma_addr_t *iova, size_t *size)
 {
 	struct scatterlist *sg;
-	size_t buffer_size;
-	size_t mapped_size;
+	size_t buffer_size = 0, requested;
+	ssize_t mapped_size;
+	dma_addr_t mapped_iova;
 	int i;
 
-	if (!pool)
+	if (!domain || !pool || !table || !table->sgl || !table->orig_nents ||
+	    !iova || !size)
+		return -EINVAL;
+	requested = *size;
+	*iova = 0;
+	for_each_sg(table->sgl, sg, table->orig_nents, i) {
+		if (sg_dma_is_bus_address(sg) ||
+		    check_add_overflow(buffer_size, (size_t)sg->length,
+				       &buffer_size))
+			return -EINVAL;
+	}
+
+	/* Private mappings must cover the requested buffer exactly, not
+	 * allocate or publish addresses for missing backing pages.
+	 */
+	if (!buffer_size || requested > buffer_size || buffer_size > SSIZE_MAX)
 		return -EINVAL;
 
-	buffer_size = 0;
-	for_each_sg(table->sgl, sg, table->orig_nents, i)
-		buffer_size += sg->length;
-
-	/*
-	 * The real buffer size is less than it was requested by the caller.
-	 * Handle this gracefully by allocating more IOVA space. This will
-	 * prevent out of bounds access, which instead will result in IOMMU
-	 * page faults.
-	 */
-	if (buffer_size < *size)
-		buffer_size = *size;
-
-	*iova = gen_pool_alloc(pool, buffer_size);
-	if (!*iova)
+	mapped_iova = gen_pool_alloc(pool, buffer_size);
+	if (!mapped_iova)
 		return -ENOMEM;
 
-	mapped_size = iommu_map_sgtable(domain, *iova, table, prot);
-	if (mapped_size < *size) {
-		CAM_ERR(CAM_SMMU, "iommu_map_sgtable() failed");
-		goto err_free_iova;
+	mapped_size = iommu_map_sgtable(domain, mapped_iova, table, prot);
+	if (mapped_size < 0) {
+		/* iommu_map_sg() already undoes all partial mappings on error. */
+		gen_pool_free(pool, mapped_iova, buffer_size);
+		return (int)mapped_size;
 	}
-	*size = mapped_size;
+	if (WARN_ON_ONCE((size_t)mapped_size != buffer_size)) {
+		/* With all SG entries private and no overflow, success is full-size. */
+		if (mapped_size)
+			iommu_unmap(domain, mapped_iova, mapped_size);
+		gen_pool_free(pool, mapped_iova, buffer_size);
+		return -EIO;
+	}
 
+	*iova = mapped_iova;
+	*size = buffer_size;
 	return 0;
-
-err_free_iova:
-	gen_pool_free(pool, *iova, buffer_size);
-
-	return -ENOMEM;
 }
 
 static void cam_smmu_unmap_from_pool(struct iommu_domain *domain,
@@ -2001,31 +2020,33 @@ static int cam_smmu_map_buffer_validate(struct dma_buf *buf,
 	long microsec = 0;
 
 	if (IS_ERR_OR_NULL(buf)) {
-		rc = PTR_ERR(buf);
+		rc = buf ? PTR_ERR(buf) : -EINVAL;
 		CAM_ERR(CAM_SMMU,
 			"Error: invalid dma_buf rc = %d", rc);
 		goto err_out;
 	}
 
-	if (!mapping_info) {
+	if (!mapping_info || !paddr_ptr || !len_ptr) {
 		rc = -EINVAL;
 		CAM_ERR(CAM_SMMU, "Error: mapping_info is invalid");
 		goto err_out;
 	}
 
+	*mapping_info = NULL;
+	*paddr_ptr = 0;
 	if (iommu_cb_set.map_profile_enable)
 		CAM_GET_TIMESTAMP(ts1);
 
 	attach = dma_buf_attach(buf, cb->dev);
 	if (IS_ERR_OR_NULL(attach)) {
-		rc = PTR_ERR(attach);
+		rc = attach ? PTR_ERR(attach) : -ENOMEM;
 		CAM_ERR(CAM_SMMU, "Error: dma buf attach failed");
 		goto err_out;
 	}
 
 	table = cam_compat_dmabuf_map_attach(attach, dma_dir);
 	if (IS_ERR_OR_NULL(table)) {
-		rc = PTR_ERR(table);
+		rc = table ? PTR_ERR(table) : -ENOMEM;
 		CAM_ERR(CAM_SMMU, "Error: dma map attachment failed");
 		goto err_buf_detach;
 	}
@@ -2052,7 +2073,7 @@ static int cam_smmu_map_buffer_validate(struct dma_buf *buf,
 			"Buffer map failed, region_id=%u, size=%zu, idx=%d, handle=%d",
 			region_id, *len_ptr, idx,
 			iommu_cb_set.cb_info[idx].handle);
-		goto err_free_iova;
+		goto err_buf_unmap_attach;
 	}
 
 	if (region_id == CAM_SMMU_REGION_SHARED)
@@ -2108,12 +2129,19 @@ static int cam_smmu_map_buffer_validate(struct dma_buf *buf,
 		idx, buf, (void *)iommu_cb_set.cb_info[idx].dev,
 		(void *)*paddr_ptr, (unsigned int)*len_ptr);
 
+	get_dma_buf(buf);
 	cam_compat_dmabuf_unmap_attach(attach, table, dma_dir);
 
 	return 0;
 
 err_free_iova:
-	cam_smmu_unmap_from_pool(cb->domain, pool, *len_ptr, *paddr_ptr);
+	if (region_id == CAM_SMMU_REGION_SHARED)
+		cb->shared_mapping_size -= *len_ptr;
+	else
+		cb->io_mapping_size -= *len_ptr;
+	cam_smmu_unmap_from_pool(cb->domain, pool, *paddr_ptr, *len_ptr);
+	*paddr_ptr = 0;
+	*len_ptr = 0;
 err_buf_unmap_attach:
 	cam_compat_dmabuf_unmap_attach(attach, table, dma_dir);
 err_buf_detach:
@@ -2221,6 +2249,7 @@ static int cam_smmu_unmap_buf_and_remove_from_list(
 		cb->io_mapping_size -= mapping_info->len;
 
 	dma_buf_detach(mapping_info->buf, mapping_info->attach);
+	dma_buf_put(mapping_info->buf);
 
 	if (iommu_cb_set.map_profile_enable) {
 		CAM_GET_TIMESTAMP(ts2);
@@ -2239,14 +2268,14 @@ static int cam_smmu_unmap_buf_and_remove_from_list(
 }
 
 static enum cam_smmu_buf_state cam_smmu_check_fd_in_list(int idx,
-	int ion_fd, dma_addr_t *paddr_ptr, size_t *len_ptr,
+	int ion_fd, struct dma_buf *dmabuf, dma_addr_t *paddr_ptr, size_t *len_ptr,
 	struct timespec64 **ts_mapping)
 {
 	struct cam_dma_buff_info *mapping;
 
 	list_for_each_entry(mapping,
 		&iommu_cb_set.cb_info[idx].smmu_buf_list, list) {
-		if (mapping->ion_fd == ion_fd) {
+		if (dmabuf && mapping->ion_fd == ion_fd && mapping->buf == dmabuf) {
 			*paddr_ptr = mapping->paddr;
 			*len_ptr = mapping->len;
 			*ts_mapping = &mapping->ts;
@@ -2258,14 +2287,14 @@ static enum cam_smmu_buf_state cam_smmu_check_fd_in_list(int idx,
 }
 
 static enum cam_smmu_buf_state cam_smmu_user_reuse_fd_in_list(int idx,
-	int ion_fd, dma_addr_t *paddr_ptr, size_t *len_ptr,
+	int ion_fd, struct dma_buf *dmabuf, dma_addr_t *paddr_ptr, size_t *len_ptr,
 	struct timespec64 **ts_mapping)
 {
 	struct cam_dma_buff_info *mapping;
 
 	list_for_each_entry(mapping,
 		&iommu_cb_set.cb_info[idx].smmu_buf_list, list) {
-		if (mapping->ion_fd == ion_fd) {
+		if (dmabuf && mapping->ion_fd == ion_fd && mapping->buf == dmabuf) {
 			*paddr_ptr = mapping->paddr;
 			*len_ptr = mapping->len;
 			*ts_mapping = &mapping->ts;
@@ -2295,7 +2324,7 @@ static enum cam_smmu_buf_state cam_smmu_check_dma_buf_in_list(int idx,
 }
 
 static enum cam_smmu_buf_state cam_smmu_check_secure_fd_in_list(int idx,
-					int ion_fd, dma_addr_t *paddr_ptr,
+					int ion_fd, struct dma_buf *dmabuf, dma_addr_t *paddr_ptr,
 					size_t *len_ptr)
 {
 	struct cam_sec_buff_info *mapping;
@@ -2303,7 +2332,7 @@ static enum cam_smmu_buf_state cam_smmu_check_secure_fd_in_list(int idx,
 	list_for_each_entry(mapping,
 			&iommu_cb_set.cb_info[idx].smmu_buf_list,
 			list) {
-		if (mapping->ion_fd == ion_fd) {
+		if (dmabuf && mapping->ion_fd == ion_fd && mapping->buf == dmabuf) {
 			*paddr_ptr = mapping->paddr;
 			*len_ptr = mapping->len;
 			mapping->ref_count++;
@@ -2315,14 +2344,14 @@ static enum cam_smmu_buf_state cam_smmu_check_secure_fd_in_list(int idx,
 }
 
 static enum cam_smmu_buf_state cam_smmu_validate_secure_fd_in_list(int idx,
-	int ion_fd, dma_addr_t *paddr_ptr, size_t *len_ptr)
+	int ion_fd, struct dma_buf *dmabuf, dma_addr_t *paddr_ptr, size_t *len_ptr)
 {
 	struct cam_sec_buff_info *mapping;
 
 	list_for_each_entry(mapping,
 			&iommu_cb_set.cb_info[idx].smmu_buf_list,
 			list) {
-		if (mapping->ion_fd == ion_fd) {
+		if (dmabuf && mapping->ion_fd == ion_fd && mapping->buf == dmabuf) {
 			*paddr_ptr = mapping->paddr;
 			*len_ptr = mapping->len;
 			return CAM_SMMU_BUFF_EXIST;
@@ -2742,14 +2771,14 @@ static int cam_smmu_map_stage2_buffer_and_add_to_list(int idx, int ion_fd,
 		CAM_ERR(CAM_SMMU,
 			"Error: dma buf attach failed, idx=%d, ion_fd=%d",
 			idx, ion_fd);
-		rc = PTR_ERR(attach);
+		rc = attach ? PTR_ERR(attach) : -ENOMEM;
 		goto err_out;
 	}
 
 	table = cam_compat_dmabuf_map_attach(attach, dma_dir);
 	if (IS_ERR_OR_NULL(table)) {
 		CAM_ERR(CAM_SMMU, "Error: dma buf map attachment failed");
-		rc = PTR_ERR(table);
+		rc = table ? PTR_ERR(table) : -ENOMEM;
 		goto err_detach;
 	}
 
@@ -2778,7 +2807,8 @@ static int cam_smmu_map_stage2_buffer_and_add_to_list(int idx, int ion_fd,
 			(void *)iommu_cb_set.cb_info[idx].dev,
 			(void *)*paddr_ptr, (unsigned int)*len_ptr);
 
-	/* add to the list */
+	/* This stage-2 mapping holds its own buffer reference until detach. */
+	get_dma_buf(dmabuf);
 	list_add(&mapping_info->list, &iommu_cb_set.cb_info[idx].smmu_buf_list);
 
 	return 0;
@@ -2788,6 +2818,8 @@ err_unmap_sg:
 err_detach:
 	dma_buf_detach(dmabuf, attach);
 err_out:
+	*paddr_ptr = 0;
+	*len_ptr = 0;
 	return rc;
 }
 
@@ -2800,7 +2832,7 @@ int cam_smmu_map_stage2_iova(int handle,
 	enum dma_data_direction dma_dir;
 	enum cam_smmu_buf_state buf_state;
 
-	if (!paddr_ptr || !len_ptr) {
+	if (IS_ERR_OR_NULL(dmabuf) || !paddr_ptr || !len_ptr) {
 		CAM_ERR(CAM_SMMU,
 			"Error: Invalid inputs, paddr_ptr:%pK, len_ptr: %pK",
 			paddr_ptr, len_ptr);
@@ -2843,7 +2875,7 @@ int cam_smmu_map_stage2_iova(int handle,
 		goto get_addr_end;
 	}
 
-	buf_state = cam_smmu_check_secure_fd_in_list(idx, ion_fd, paddr_ptr,
+	buf_state = cam_smmu_check_secure_fd_in_list(idx, ion_fd, dmabuf, paddr_ptr,
 			len_ptr);
 	if (buf_state == CAM_SMMU_BUFF_EXIST) {
 		CAM_DBG(CAM_SMMU,
@@ -2886,6 +2918,7 @@ static int cam_smmu_secure_unmap_buf_and_remove_from_list(
 	cam_compat_dmabuf_unmap_attach(mapping_info->attach,
 		mapping_info->table, mapping_info->dir);
 	dma_buf_detach(mapping_info->buf, mapping_info->attach);
+	dma_buf_put(mapping_info->buf);
 	mapping_info->buf = NULL;
 
 	list_del_init(&mapping_info->list);
@@ -2897,7 +2930,7 @@ static int cam_smmu_secure_unmap_buf_and_remove_from_list(
 	return 0;
 }
 
-int cam_smmu_unmap_stage2_iova(int handle, int ion_fd)
+int cam_smmu_unmap_stage2_iova(int handle, int ion_fd, struct dma_buf *dmabuf)
 {
 	int idx, rc;
 	struct cam_sec_buff_info *mapping_info;
@@ -2929,7 +2962,7 @@ int cam_smmu_unmap_stage2_iova(int handle, int ion_fd)
 	}
 
 	/* based on ion fd and index, we can find mapping info of buffer */
-	mapping_info = cam_smmu_find_mapping_by_sec_buf_idx(idx, ion_fd);
+	mapping_info = cam_smmu_find_mapping_by_sec_buf_idx(idx, ion_fd, dmabuf);
 	if (!mapping_info) {
 		CAM_ERR(CAM_SMMU,
 			"Error: Invalid params! idx = %d, fd = %d",
@@ -3010,6 +3043,9 @@ int cam_smmu_map_user_iova(int handle, int ion_fd, bool dis_delayed_unmap,
 	enum cam_smmu_buf_state buf_state;
 	enum dma_data_direction dma_dir;
 
+	if (IS_ERR_OR_NULL(dmabuf))
+		return -EINVAL;
+
 	rc = cam_smmu_map_iova_validate_params(handle, dir, paddr_ptr,
 		len_ptr, region_id);
 	if (rc) {
@@ -3044,7 +3080,7 @@ int cam_smmu_map_user_iova(int handle, int ion_fd, bool dis_delayed_unmap,
 		goto get_addr_end;
 	}
 
-	buf_state = cam_smmu_user_reuse_fd_in_list(idx, ion_fd, paddr_ptr,
+	buf_state = cam_smmu_user_reuse_fd_in_list(idx, ion_fd, dmabuf, paddr_ptr,
 		len_ptr, &ts);
 	if (buf_state == CAM_SMMU_BUFF_EXIST) {
 		uint64_t ms = 0, tmp = 0, hrs = 0, min = 0, sec = 0;
@@ -3142,7 +3178,7 @@ get_addr_end:
 }
 EXPORT_SYMBOL(cam_smmu_map_kernel_iova);
 
-int cam_smmu_get_iova(int handle, int ion_fd,
+int cam_smmu_get_iova(int handle, int ion_fd, struct dma_buf *dmabuf,
 	dma_addr_t *paddr_ptr, size_t *len_ptr)
 {
 	int idx, rc = 0;
@@ -3186,7 +3222,7 @@ int cam_smmu_get_iova(int handle, int ion_fd,
 		goto get_addr_end;
 	}
 
-	buf_state = cam_smmu_check_fd_in_list(idx, ion_fd, paddr_ptr,
+	buf_state = cam_smmu_check_fd_in_list(idx, ion_fd, dmabuf, paddr_ptr,
 		len_ptr, &ts);
 	if (buf_state == CAM_SMMU_BUFF_NOT_EXIST) {
 		CAM_ERR(CAM_SMMU, "ion_fd:%d not in the mapped list", ion_fd);
@@ -3201,7 +3237,7 @@ get_addr_end:
 }
 EXPORT_SYMBOL(cam_smmu_get_iova);
 
-int cam_smmu_get_stage2_iova(int handle, int ion_fd,
+int cam_smmu_get_stage2_iova(int handle, int ion_fd, struct dma_buf *dmabuf,
 	dma_addr_t *paddr_ptr, size_t *len_ptr)
 {
 	int idx, rc = 0;
@@ -3245,7 +3281,7 @@ int cam_smmu_get_stage2_iova(int handle, int ion_fd,
 	}
 
 	buf_state = cam_smmu_validate_secure_fd_in_list(idx,
-		ion_fd,
+		ion_fd, dmabuf,
 		paddr_ptr,
 		len_ptr);
 
@@ -3283,7 +3319,7 @@ static int cam_smmu_unmap_validate_params(int handle)
 }
 
 int cam_smmu_unmap_user_iova(int handle,
-	int ion_fd, enum cam_smmu_region_id region_id)
+	int ion_fd, struct dma_buf *dmabuf, enum cam_smmu_region_id region_id)
 {
 	int idx, rc;
 	struct cam_dma_buff_info *mapping_info;
@@ -3312,7 +3348,7 @@ int cam_smmu_unmap_user_iova(int handle,
 	}
 
 	/* Based on ion_fd & index, we can find mapping info of buffer */
-	mapping_info = cam_smmu_find_mapping_by_ion_index(idx, ion_fd);
+	mapping_info = cam_smmu_find_mapping_by_ion_index(idx, ion_fd, dmabuf);
 
 	if (!mapping_info) {
 		CAM_ERR(CAM_SMMU,
@@ -3397,7 +3433,7 @@ unmap_end:
 EXPORT_SYMBOL(cam_smmu_unmap_kernel_iova);
 
 
-int cam_smmu_put_iova(int handle, int ion_fd)
+int cam_smmu_put_iova(int handle, int ion_fd, struct dma_buf *dmabuf)
 {
 	int idx;
 	int rc = 0;
@@ -3427,7 +3463,7 @@ int cam_smmu_put_iova(int handle, int ion_fd)
 	}
 
 	/* based on ion fd and index, we can find mapping info of buffer */
-	mapping_info = cam_smmu_find_mapping_by_ion_index(idx, ion_fd);
+	mapping_info = cam_smmu_find_mapping_by_ion_index(idx, ion_fd, dmabuf);
 	if (!mapping_info) {
 		CAM_ERR(CAM_SMMU, "Error: Invalid params idx = %d, fd = %d",
 			idx, ion_fd);
@@ -3470,7 +3506,8 @@ int cam_smmu_destroy_handle(int handle)
 	if (!list_empty_careful(&iommu_cb_set.cb_info[idx].smmu_buf_list)) {
 		CAM_ERR(CAM_SMMU, "UMD %s buffer list is not clean",
 			iommu_cb_set.cb_info[idx].name[0]);
-		cam_smmu_print_user_list(idx);
+		if (!iommu_cb_set.cb_info[idx].is_secure)
+			cam_smmu_print_user_list(idx);
 		cam_smmu_clean_user_buffer_list(idx);
 	}
 

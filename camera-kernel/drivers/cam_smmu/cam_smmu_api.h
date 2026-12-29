@@ -160,7 +160,7 @@ int cam_smmu_map_kernel_iova(int handle,
  * @return Status of operation. Negative in case of error. Zero otherwise.
  */
 int cam_smmu_unmap_user_iova(int handle,
-	int ion_fd, enum cam_smmu_region_id region_id);
+	int ion_fd, struct dma_buf *dmabuf, enum cam_smmu_region_id region_id);
 
 /**
  * @brief       : Unmaps kernel IOVA for calling driver
@@ -266,7 +266,7 @@ void cam_smmu_unset_client_page_fault_handler(int handle, void *token);
  *
  * @return Status of operation. Negative in case of error. Zero otherwise.
  */
-int cam_smmu_get_iova(int handle, int ion_fd,
+int cam_smmu_get_iova(int handle, int ion_fd, struct dma_buf *dmabuf,
 	dma_addr_t *paddr_ptr, size_t *len_ptr);
 
 /**
@@ -279,7 +279,7 @@ int cam_smmu_get_iova(int handle, int ion_fd,
  *
  * @return Status of operation. Negative in case of error. Zero otherwise.
  */
-int cam_smmu_get_stage2_iova(int handle, int ion_fd,
+int cam_smmu_get_stage2_iova(int handle, int ion_fd, struct dma_buf *dmabuf,
 	dma_addr_t *paddr_ptr, size_t *len_ptr);
 
 /**
@@ -290,7 +290,7 @@ int cam_smmu_get_stage2_iova(int handle, int ion_fd,
  *
  * @return Status of operation. Negative in case of error. Zero otherwise.
  */
-int cam_smmu_put_iova(int handle, int ion_fd);
+int cam_smmu_put_iova(int handle, int ion_fd, struct dma_buf *dmabuf);
 
 /**
  * @brief Maps secure memory for SMMU handle
@@ -315,7 +315,7 @@ int cam_smmu_map_stage2_iova(int handle,
  *
  * @return Status of operation. Negative in case of error. Zero otherwise.
  */
-int cam_smmu_unmap_stage2_iova(int handle, int ion_fd);
+int cam_smmu_unmap_stage2_iova(int handle, int ion_fd, struct dma_buf *dmabuf);
 
 /**
  * @brief Allocates firmware for context bank
