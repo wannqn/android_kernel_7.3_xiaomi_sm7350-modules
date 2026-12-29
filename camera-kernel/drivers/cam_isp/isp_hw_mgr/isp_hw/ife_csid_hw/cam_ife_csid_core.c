@@ -882,6 +882,11 @@ int cam_ife_csid_cid_reserve(struct cam_ife_csid_hw *csid_hw,
 
 			csid_hw->csid_info->phy_num_mask = 0x7;
 		break;
+	case CAM_CPAS_TITAN_570_V200:
+		/* Shima uses the register table PHY selector mask. */
+		csid_hw->csid_info->phy_num_mask =
+			csid_hw->csid_info->csid_reg->csi2_reg->csi2_rx_phy_num_mask;
+		break;
 	default:
 		break;
 	}
