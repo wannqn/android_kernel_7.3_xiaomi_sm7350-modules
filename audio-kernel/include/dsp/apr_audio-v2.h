@@ -4158,7 +4158,15 @@ struct afe_param_id_cdc_dma_data_align {
 	uint32_t	cdc_dma_data_align;
 } __packed;
 
+/* Renoir's 32-bit vendor HAL and legacy AFE firmware use six ABR entries.
+ * Their packed LDAC/aptX-ABR payload includes the sixth entry before IMC.
+ * Keep the generic five-entry interface for other board targets.
+ */
+#ifdef CONFIG_TARGET_PRODUCT_RENOIR
+#define MAX_ABR_LEVELS 6
+#else
 #define MAX_ABR_LEVELS 5
+#endif
 
 struct afe_bit_rate_level_map_t {
 	/*
