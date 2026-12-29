@@ -11,7 +11,7 @@ From the port root in WSL, with a prepared kernel:
     source build-integration/env.sh
     export VENDOR_OUT="$BI/vendor-objtest/vidc-restore"
     modules/bringup/build-renoir73.sh --objects video
-    python3 modules/redwood/video/tests/renoir/verify.py --object "$VENDOR_OUT/video/msm-vidc.o"
+    python3 modules/renoir/video/tests/renoir/verify.py --object "$VENDOR_OUT/video/msm-vidc.o"
 
 The test compares actual arm32/arm64 UAPI fixture bytes, executes production crop/complexity policy and HFI packetizer on a recording transport, and checks the aggregate ELF. It does not load a module, emulate firmware or validate playback/capture. Final module linking, symbol CRCs and packaging belong to the shared integrated build.
 

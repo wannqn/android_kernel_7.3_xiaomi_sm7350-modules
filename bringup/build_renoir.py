@@ -114,8 +114,8 @@ def stage(g):
  elif g=='fm':
   p=copy('renoir-fm','renoir-fm');make(p,['radio-i2c-rtc6226-qca'])
  elif g=='bluetooth':
-  p=copy('redwood/btpower','btpower');make(p,['btpower'])
-  p=copy('redwood/btfmslim','btfmslim');make(p,['bt_fm_slim'],deps=['btpower'])
+  p=copy('renoir/btpower','btpower');make(p,['btpower'])
+  p=copy('renoir/btfmslim','btfmslim');make(p,['bt_fm_slim'],deps=['btpower'])
  elif g=='nfc':
   p=copy('nfc-driver','nfc-driver');make(p,['nxp-nci'],['CONFIG_NXP_NFC_I2C=m'])
  elif g=='camera':
@@ -128,7 +128,7 @@ def stage(g):
   w=copy('wlan','wlan');p=w/'qcacld-3.0';plat=w/'platform'
   make(p,['qca_cld3_qca6490'],['WLAN_ROOT='+str(p),'WLAN_PROFILE=lahaina_gki_qca6490','MODNAME=qca_cld3_qca6490','CHIP_NAME=qca6490','BUILD_DIAG_VERSION=y','CONFIG_QCA_CLD_WLAN=m','CONFIG_QCA_WIFI_ISOC=0','CONFIG_QCA_WIFI_2_0=1','QCA_WIFI_FTM_NL80211=y','KCFLAGS=-I'+str(plat/'inc')+' -I'+str(w/'inc-net')+' '+' '.join('-include '+str(p/'configs'/i) for i in ['kbuild_defines.h','config_to_feature.h','grep_defines_lahaina.h'])+' -Wno-macro-redefined -DWLAN_OPEN_SOURCE -Wno-error=missing-prototypes -Wno-error=unused-variable -Wno-error=unused-but-set-variable'],['wlan/platform'])
  elif g=='video':
-  p=copy('redwood/video','video');make(p,['msm-vidc'])
+  p=copy('renoir/video','video');make(p,['msm-vidc'])
  elif g=='mmrm':
   p=copy('mmrm-driver','mmrm-driver');make(p,['msm-mmrm'])
  elif g=='synx':
