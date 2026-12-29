@@ -450,7 +450,8 @@ put_iova(struct drm_gem_object *obj)
 
 /* get iova, taking a reference.  Should have a matching put */
 static int msm_gem_get_iova_locked(struct drm_gem_object *obj,
-		struct msm_gem_address_space *aspace, uint64_t *iova)
+		struct msm_gem_address_space *aspace, uint64_t *iova,
+		bool scanout)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
 	struct msm_gem_vma *vma;
@@ -459,9 +460,37 @@ static int msm_gem_get_iova_locked(struct drm_gem_object *obj,
 
 	WARN_ON(!mutex_is_locked(&msm_obj->lock));
 
+	/* Do not hand the buffer to the display or change its DMA attachment
+	 * until the matching CPU_FINISH has handed ownership back.
+	 * CPU_PREP creates the first native mapping before setting this flag.
+	 */
+	if (msm_obj->last_cpu_prep_op)
+		return -EBUSY;
+
 	vma = lookup_vma(obj, aspace);
 
 	dev = msm_gem_get_aspace_device(aspace);
+
+	/* Local cached SDE BOs use a single actual nonsecure DMA mapping.
+	 * A single sg_table cannot carry DMA addresses for two different
+	 * masters, and an unmapped VMA is not a valid cache-sync target.
+	 */
+	if ((msm_obj->flags & MSM_BO_CACHED) && !obj->import_attach) {
+		struct msm_gem_address_space *ns_aspace;
+
+		ns_aspace = msm_gem_smmu_address_space_get(obj->dev,
+							MSM_SMMU_DOMAIN_UNSECURE);
+		if (!(msm_obj->flags & MSM_BO_SCANOUT) ||
+		    IS_ERR_OR_NULL(ns_aspace) || ns_aspace != aspace ||
+		    msm_obj->aspace != aspace || !dev ||
+		    !READ_ONCE(aspace->domain_attached) ||
+		    !of_device_is_compatible(dev->of_node, "qcom,smmu_sde_unsec") ||
+		    msm_obj->vram_node || (msm_obj->flags & MSM_BO_EXTBUF))
+			return -EINVAL;
+		if (!list_empty(&msm_obj->vmas) &&
+		    (!vma || !list_is_singular(&msm_obj->vmas) || !vma->iova))
+			return -EINVAL;
+	}
 	if (!vma) {
 		struct page **pages;
 		struct dma_buf *dmabuf;
@@ -536,6 +565,11 @@ static int msm_gem_get_iova_locked(struct drm_gem_object *obj,
 			goto fail;
 		}
 
+		if (!msm_obj->sgt || !msm_obj->sgt->sgl ||
+		    !msm_obj->sgt->orig_nents) {
+			ret = -EINVAL;
+			goto fail;
+		}
 		ret = msm_gem_map_vma(aspace, vma, msm_obj->sgt,
 				obj->size >> PAGE_SHIFT,
 				msm_obj->flags);
@@ -545,16 +579,28 @@ static int msm_gem_get_iova_locked(struct drm_gem_object *obj,
 
 	*iova = vma->iova;
 
-	if (aspace &&  !msm_obj->in_active_list) {
+	/* CPU_PREP creates a mapping but does not activate a display plane.
+	 * The subsequent normal scanout path enrolls it as before. In
+	 * particular PREP adds no obj->lock -> list_lock acquisition.
+	 */
+	if (scanout && aspace && !msm_obj->in_active_list) {
 		mutex_lock(&aspace->list_lock);
 		msm_gem_add_obj_to_aspace_active_list(aspace, obj);
 		mutex_unlock(&aspace->list_lock);
 	}
 
-	if (dev && !dev_is_dma_coherent(dev) && (msm_obj->flags & MSM_BO_CACHED)
-		&& (msm_obj->sgt)) {
-		dma_sync_sg_for_device(dev, msm_obj->sgt->sgl,
-			msm_obj->sgt->nents, DMA_BIDIRECTIONAL);
+	if (msm_obj->flags & MSM_BO_CACHED) {
+		/* The actual map uses this aspace's DMA device with
+		 * DMA_BIDIRECTIONAL. Never sync a physical-page-only SG table,
+		 * or a stale/imported mapping for a different DMA device.
+		 */
+		if (!dev || !msm_obj->sgt || !msm_obj->sgt->sgl ||
+		    !msm_obj->sgt->orig_nents || !vma->iova ||
+		    sg_dma_address(msm_obj->sgt->sgl) != vma->iova ||
+		    !sg_dma_len(msm_obj->sgt->sgl) ||
+		    (obj->import_attach && obj->import_attach->dev != dev))
+			return -EINVAL;
+		dma_sync_sgtable_for_device(dev, msm_obj->sgt, DMA_BIDIRECTIONAL);
 	}
 
 	return 0;
@@ -571,7 +617,7 @@ int msm_gem_get_iova(struct drm_gem_object *obj,
 	int ret;
 
 	mutex_lock(&msm_obj->lock);
-	ret = msm_gem_get_iova_locked(obj, aspace, iova);
+	ret = msm_gem_get_iova_locked(obj, aspace, iova, true);
 	mutex_unlock(&msm_obj->lock);
 
 	return ret;
@@ -606,6 +652,11 @@ void msm_gem_unpin_iova(struct drm_gem_object *obj,
 	struct msm_gem_vma *vma;
 
 	mutex_lock(&msm_obj->lock);
+	if (msm_obj->last_cpu_prep_op) {
+		pr_warn_ratelimited("renoir-display: retaining GEM mapping during CPU access\n");
+		mutex_unlock(&msm_obj->lock);
+		return;
+	}
 	vma = lookup_vma(obj, aspace);
 
 	if (!WARN_ON(!vma))
@@ -658,7 +709,8 @@ void msm_gem_aspace_domain_attach_detach_update(
 			obj = &msm_obj->base;
 			if (obj->import_attach) {
 				mutex_lock(&msm_obj->lock);
-				put_iova(obj);
+				if (!msm_obj->last_cpu_prep_op)
+					put_iova(obj);
 				msm_obj->obj_dirty = true;
 				mutex_unlock(&msm_obj->lock);
 			}
@@ -799,6 +851,10 @@ int msm_gem_madvise(struct drm_gem_object *obj, unsigned madv)
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
 
 	mutex_lock(&msm_obj->lock);
+	if (msm_obj->last_cpu_prep_op) {
+		mutex_unlock(&msm_obj->lock);
+		return -EBUSY;
+	}
 	if (msm_obj->madv != __MSM_MADV_PURGED)
 		msm_obj->madv = madv;
 
@@ -841,78 +897,161 @@ void msm_gem_vunmap(struct drm_gem_object *obj, enum msm_gem_lock subclass)
 
 static inline enum dma_data_direction msm_op_to_dma_dir(u32 op)
 {
+	if ((op & (MSM_PREP_READ | MSM_PREP_WRITE)) ==
+	    (MSM_PREP_READ | MSM_PREP_WRITE))
+		return DMA_BIDIRECTIONAL;
 	if (op & MSM_PREP_READ)
 		return DMA_FROM_DEVICE;
-	else if (op & MSM_PREP_WRITE)
+	if (op & MSM_PREP_WRITE)
 		return DMA_TO_DEVICE;
-	else
-		return DMA_BIDIRECTIONAL;
+	return DMA_BIDIRECTIONAL;
+}
+
+/*
+ * A native display BO's SG list initially contains only pages, no DMA
+ * addresses. The standard SDE scanout mapping sets them up via its real
+ * nonsecure client device and DMA_BIDIRECTIONAL. Establish that mapping
+ * before CPU ownership is handed out; then sync with that mapping's same
+ * device and direction. It is retained by the normal VMA lifetime and
+ * unmapped by put_iova/free. No DMA-address fabrication and no second map.
+ *
+ * Called with the BO mutex held. FINI must never manufacture or replace a
+ * mapping while the CPU owns it: a detached/stale mapping is an error.
+ */
+static int msm_gem_cpu_mapping_locked(struct drm_gem_object *obj, bool create,
+				      struct device **dma_dev)
+{
+	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+	struct msm_gem_address_space *aspace;
+	struct msm_gem_vma *vma;
+	struct device *dev;
+	u64 iova;
+	int ret;
+
+	lockdep_assert_held(&msm_obj->lock);
+	aspace = msm_gem_smmu_address_space_get(obj->dev,
+					     MSM_SMMU_DOMAIN_UNSECURE);
+	if (!(msm_obj->flags & MSM_BO_SCANOUT) ||
+	    msm_obj->madv != MSM_MADV_WILLNEED ||
+	    IS_ERR_OR_NULL(aspace) || aspace != msm_obj->aspace ||
+	    !READ_ONCE(aspace->domain_attached) || msm_obj->vram_node ||
+	    obj->import_attach || (msm_obj->flags & MSM_BO_EXTBUF))
+		return -EINVAL;
+	dev = msm_gem_get_aspace_device(aspace);
+	if (!dev || !of_device_is_compatible(dev->of_node, "qcom,smmu_sde_unsec"))
+		return -ENODEV;
+
+	vma = lookup_vma(obj, aspace);
+	if (!vma) {
+		if (!create || !list_empty(&msm_obj->vmas))
+			return -EINVAL;
+		ret = msm_gem_get_iova_locked(obj, aspace, &iova, false);
+		if (ret)
+			return ret;
+		vma = lookup_vma(obj, aspace);
+	}
+	if (!vma || !list_is_singular(&msm_obj->vmas) || !vma->iova ||
+	    !msm_obj->sgt || !msm_obj->sgt->sgl || !msm_obj->sgt->orig_nents ||
+	    !sg_dma_len(msm_obj->sgt->sgl) ||
+	    sg_dma_address(msm_obj->sgt->sgl) != vma->iova)
+		return -EINVAL;
+
+	*dma_dev = dev;
+	return 0;
 }
 
 int msm_gem_cpu_prep(struct drm_gem_object *obj, uint32_t op, ktime_t *timeout)
 {
 	struct msm_gem_object *msm_obj;
-	struct drm_device *dev;
+	struct device *dma_dev;
 	bool write = !!(op & MSM_PREP_WRITE);
 	unsigned long remain =
 		op & MSM_PREP_NOSYNC ? 0 : timeout_to_jiffies(timeout);
 	long ret;
 
-	if (!obj)
+	if (!obj || !obj->dev)
 		return -EINVAL;
 
 	msm_obj = to_msm_bo(obj);
-	dev = obj->dev;
-
-	if (!msm_obj || !dev)
-		return -EINVAL;
-
-	ret = dma_resv_wait_timeout(msm_obj->resv, write, true, remain);
+	ret = dma_resv_wait_timeout(msm_obj->resv, dma_resv_usage_rw(write),
+				   true, remain);
 	if (ret == 0)
 		return remain == 0 ? -EBUSY : -ETIMEDOUT;
 	else if (ret < 0)
 		return ret;
 
-	/* cache maintenance */
-	if (msm_obj->flags & MSM_BO_CACHED) {
-		if (!msm_obj->sgt)
-			return -EINVAL;  /* sgt not set up, not an OOM condition */
-		dma_sync_sgtable_for_cpu(dev->dev, msm_obj->sgt,
-					 msm_op_to_dma_dir(op));
-		msm_obj->last_cpu_prep_op = op;
-	}
+	if (!obj->import_attach && !(msm_obj->flags & MSM_BO_CACHED))
+		return 0;
+	if (!(op & (MSM_PREP_READ | MSM_PREP_WRITE)))
+		return -EINVAL;
 
-	return 0;
+	ret = mutex_lock_interruptible(&msm_obj->lock);
+	if (ret)
+		return ret;
+	if (msm_obj->last_cpu_prep_op) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	if (obj->import_attach) {
+		/* Imported dma-buf cache ownership belongs to its exporter. */
+		ret = dma_buf_begin_cpu_access(obj->import_attach->dmabuf,
+					      msm_op_to_dma_dir(op));
+	} else {
+		ret = msm_gem_cpu_mapping_locked(obj, true, &dma_dev);
+		if (ret)
+			goto unlock;
+		dma_sync_sgtable_for_cpu(dma_dev, msm_obj->sgt,
+					 DMA_BIDIRECTIONAL);
+	}
+	if (!ret)
+		msm_obj->last_cpu_prep_op = op;
+unlock:
+	mutex_unlock(&msm_obj->lock);
+	if (ret)
+		pr_err_ratelimited("renoir-display: GEM CPU_PREP DMA ownership failed (%ld)\n", ret);
+	return ret;
 }
 
 int msm_gem_cpu_fini(struct drm_gem_object *obj)
 {
-	/* cache maintenance */
-	struct drm_device *dev;
 	struct msm_gem_object *msm_obj;
+	struct device *dma_dev;
+	int ret;
 
-	if (!obj)
+	if (!obj || !obj->dev)
 		return -EINVAL;
-
-	dev = obj->dev;
 	msm_obj = to_msm_bo(obj);
-
-	if (!msm_obj || !dev)
-		return -EINVAL;
-
-	if (msm_obj->flags & MSM_BO_CACHED) {
-		/* fini without a prep is almost certainly a userspace error */
-		WARN_ON(msm_obj->last_cpu_prep_op == 0);
-		if (!msm_obj->sgt) {
-			msm_obj->last_cpu_prep_op = 0;
-			return -ENOMEM;
-		}
-		dma_sync_sgtable_for_device(dev->dev, msm_obj->sgt,
-			msm_op_to_dma_dir(msm_obj->last_cpu_prep_op));
-		msm_obj->last_cpu_prep_op = 0;
+	if (!obj->import_attach && !(msm_obj->flags & MSM_BO_CACHED))
+		return 0;
+	ret = mutex_lock_interruptible(&msm_obj->lock);
+	if (ret)
+		return ret;
+	if (!msm_obj->last_cpu_prep_op) {
+		ret = -EINVAL;
+		goto unlock;
 	}
 
-	return 0;
+	if (obj->import_attach) {
+		ret = dma_buf_end_cpu_access(obj->import_attach->dmabuf,
+			    msm_op_to_dma_dir(msm_obj->last_cpu_prep_op));
+	} else {
+		ret = msm_gem_cpu_mapping_locked(obj, false, &dma_dev);
+		if (ret)
+			goto unlock;
+		/* The display client's actual mapped SG owns the DMA addresses. */
+		dma_sync_sgtable_for_device(dma_dev, msm_obj->sgt,
+					    DMA_BIDIRECTIONAL);
+	}
+	if (!ret) {
+		msm_obj->last_cpu_prep_op = 0;
+		if (obj->import_attach && msm_obj->obj_dirty)
+			put_iova(obj);
+	}
+unlock:
+	mutex_unlock(&msm_obj->lock);
+	if (ret)
+		pr_err_ratelimited("renoir-display: GEM CPU_FINI DMA ownership failed (%d)\n", ret);
+	return ret;
 }
 
 /* don't call directly!  Use drm_gem_object_put() and friends */
@@ -941,6 +1080,14 @@ void msm_gem_free_object(struct drm_gem_object *obj)
 	}
 
 	if (obj->import_attach) {
+		if (msm_obj->last_cpu_prep_op) {
+			int ret = dma_buf_end_cpu_access(obj->import_attach->dmabuf,
+				msm_op_to_dma_dir(msm_obj->last_cpu_prep_op));
+
+			if (ret)
+				pr_err_ratelimited("renoir-display: GEM close failed to end imported CPU access (%d)\n", ret);
+			msm_obj->last_cpu_prep_op = 0;
+		}
 		if (msm_obj->vaddr)
 			dma_buf_vunmap_unlocked(obj->import_attach->dmabuf, &map);
 

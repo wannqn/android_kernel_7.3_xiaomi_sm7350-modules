@@ -48,13 +48,23 @@ static int smmu_aspace_map_vma(struct msm_gem_address_space *aspace,
 
 	ret = aspace->mmu->funcs->map_dma_buf(aspace->mmu, sgt,
 			DMA_BIDIRECTIONAL, flags);
-	if (!ret)
-		vma->iova = sg_dma_address(sgt->sgl);
+	if (ret)
+		return ret;
 
-	/* Get a reference to the aspace to keep it around */
+	/* VMA iova == 0 is the driver's unmapped sentinel. Balance a
+	 * successful mapping before returning if it cannot be represented.
+	 */
+	if (!sg_dma_address(sgt->sgl) || !sg_dma_len(sgt->sgl)) {
+		aspace->mmu->funcs->unmap_dma_buf(aspace->mmu, sgt,
+						DMA_BIDIRECTIONAL, flags);
+		return -EINVAL;
+	}
+	vma->iova = sg_dma_address(sgt->sgl);
+
+	/* Only a successful owned mapping may hold a reference. */
 	kref_get(&aspace->kref);
 
-	return ret;
+	return 0;
 }
 
 static void smmu_aspace_destroy(struct msm_gem_address_space *aspace)
