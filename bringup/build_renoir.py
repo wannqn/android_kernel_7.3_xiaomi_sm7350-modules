@@ -159,12 +159,17 @@ def main():
  kernel_commit=githead.stdout.strip()
  if not (len(kernel_commit)==40 and ('-g'+kernel_commit[:12]+'-') in release):
   fail(f'prepared kernel release {release!r} does not match selected KERNEL commit {kernel_commit[:12]}')
- if not objonly and subprocess.run(['git','-C',str(K),'diff','--quiet','HEAD','--']).returncode:
-  fail('release vendor build requires the clean kernel source used to prepare OUT')
+ def clean_git(root):
+  return not subprocess.check_output(['git','-C',str(root),'status','--porcelain','--untracked-files=all'],text=True).strip()
+ vendgit=subprocess.run(['git','-C',str(V),'rev-parse','HEAD'],capture_output=True,text=True)
+ if vendgit.returncode:fail('expected a Git vendor source checkout')
+ vendor_commit=vendgit.stdout.strip()
+ if not objonly and (not clean_git(K) or not clean_git(V)):
+  fail('release vendor build requires clean kernel and vendor source checkouts')
  (W/'logs').mkdir(parents=True,exist_ok=True)
  lock=(W/'.renoir-lock').open('a');fcntl.flock(lock, fcntl.LOCK_EX)
  if not objonly:
-  fingerprint=sha(O/'.config')+' '+sha(O/'Module.symvers')+' '+release+' '+kernel_commit
+  fingerprint=sha(O/'.config')+' '+sha(O/'Module.symvers')+' '+release+' '+kernel_commit+' '+vendor_commit
   marker=W/'target-abi.txt'
   if marker.exists() and marker.read_text().strip()!=fingerprint:fail('staging cache belongs to a different target ABI, choose fresh VENDOR_OUT')
   marker.write_text(fingerprint+'\n')
@@ -184,9 +189,9 @@ def main():
  for n,p in sorted(built.items()):
   shutil.copy2(p,tmp/n)
   if sha(tmp/n)!=manifest[n]:fail(f'copy hash changed before publication: {n}')
- if (sha(O/'.config')+' '+sha(O/'Module.symvers')+' '+(O/'include/config/kernel.release').read_text().strip()+' '+subprocess.check_output(['git','-C',str(K),'rev-parse','HEAD'],text=True).strip())!=fingerprint:
-  fail('kernel ABI changed during vendor build; nothing published')
- (tmp/'manifest.json').write_text(json.dumps({'release':release,'kernel_commit':kernel_commit,'config_sha256':sha(O/'.config'),'symvers_sha256':sha(O/'Module.symvers'),'artifacts':manifest},indent=2)+'\n')
+ if (sha(O/'.config')+' '+sha(O/'Module.symvers')+' '+(O/'include/config/kernel.release').read_text().strip()+' '+subprocess.check_output(['git','-C',str(K),'rev-parse','HEAD'],text=True).strip()+' '+subprocess.check_output(['git','-C',str(V),'rev-parse','HEAD'],text=True).strip())!=fingerprint or not clean_git(K) or not clean_git(V):
+  fail('kernel ABI or kernel/vendor source changed during build; nothing published')
+ (tmp/'manifest.json').write_text(json.dumps({'release':release,'kernel_commit':kernel_commit,'vendor_commit':vendor_commit,'config_sha256':sha(O/'.config'),'symvers_sha256':sha(O/'Module.symvers'),'artifacts':manifest},indent=2)+'\n')
  tmp.rename(dest)
  print(f'{len(manifest)} module identities verified. Verify device-specific load closure separately.')
 if __name__=='__main__':
