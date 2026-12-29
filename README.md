@@ -13,8 +13,7 @@ not yet been rebuilt into a complete phone image.
 
 - `renoir/`: Renoir-specific board, Bluetooth power/SLIMbus, video, touch, TFA audio and peripheral modules.
 - `camera-kernel/`, `audio-kernel/`, `display-drivers/`, `graphics-kernel/`, `wlan/`: shared Qualcomm drivers with the selected Renoir adaptations.
-- Other Qualcomm driver directories: ISP, FastRPC, cellular, NFC, secure buffers, FM, MMRM, Synx and CVP support used by the target build.
-- `common/compat/`: retained historical compatibility source; **not built by the release recipe**.
+- Other Qualcomm driver directories: ISP, FastRPC, cellular, NFC, secure buffers, FM, MMRM, Synx and CVP support used by the target build. Shared upstream Qualcomm platform source is retained; obsolete donor-board standalone drivers, scheduler sidecars and compatibility adapters are not in this release tree.
 - `bringup/`: the single Renoir module build recipe and source/object checks. No experimental Android init replacement, USB diagnostic logger, installer, or device operations.
 
 ## Build

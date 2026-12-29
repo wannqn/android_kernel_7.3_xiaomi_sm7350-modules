@@ -1,4 +1,0 @@
-ccflags-y += -I$(srctree)
-
-obj-m += sched-wlt.o
-sched-wlt-y := wlt.o

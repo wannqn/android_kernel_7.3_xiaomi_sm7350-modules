@@ -1,1 +1,0 @@
-obj-m += goodix_fp.o xiaomi_fp.o
