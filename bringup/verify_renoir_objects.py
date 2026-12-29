@@ -20,7 +20,7 @@ add('rpc','exact/renoir-fastrpc','frpc-adsprpc')
 add('cellular','staged','dataipa/gsim dataipa/ipam dataipa/ipanetm datarmnet/rmnet_core datarmnet/rmnet_ctl rmnet_mem/rmnet_mem datarmnet-ext/offload/rmnet_offload datarmnet-ext/shs/rmnet_shs')
 add('peripherals','staged','btpower/btpower btfmslim/bt_fm_slim renoir-fm/radio-i2c-rtc6226-qca nfc-driver/nxp-nci')
 add('media','staged','camera-kernel/camera video/msm-vidc mmrm-driver/msm-mmrm synx-kernel/synx-driver cvp-kernel/msm-cvp')
-add('secure','staged/securemsm-kernel','qseecom_dlkm smcinvoke_dlkm qcedev-mod_dlkm qce50_dlkm qcrypto-msm_dlkm tz_log_dlkm hdcp_qseecom_dlkm qrng_dlkm')
+add('secure','staged/securemsm-kernel','qseecom_dlkm smcinvoke_dlkm qcedev-mod_dlkm qce50_dlkm qcrypto-msm_dlkm hdcp_qseecom_dlkm qrng_dlkm')
 result={'kind':'prelink-object-evidence-only','scope':'Mixed development header revisions; NOT the release ABI. No modpost, signatures, loaded drivers, ROM boot, hardware claim or partial qcacld proof. Audio, display/GPU and camera owners have independent verification.','count':sum(map(len,groups.values())),'groups':groups}
 if a.output:a.output.write_text(json.dumps(result,indent=2)+'\n')
 print(result['count'],{n:len(v) for n,v in groups.items()})

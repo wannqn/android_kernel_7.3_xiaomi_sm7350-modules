@@ -6,8 +6,8 @@ import argparse, fcntl, hashlib, json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 V=Path(__file__).resolve().parents[1]; T=V.parent
 K=Path(os.environ.get('KERNEL',T/'kernel')).resolve()
-O=Path(os.environ.get('OUT',T/'build-integration/out')).resolve()
-W=Path(os.environ.get('VENDOR_OUT',T/'build-integration/vendor-out')).resolve()
+O=Path(os.environ.get('OUT',T/'build-integration/release/out')).resolve()
+W=Path(os.environ.get('VENDOR_OUT',T/'build-integration/release/vendor-out')).resolve()
 G=['mm','secure','mmrm','display','gpu','audio','tfa','board','data','data-ext','bluetooth','fm','nfc','synx','camera','wlan-platform','wlan','video','fastrpc','cvp']
 def fail(t):raise SystemExit(t)
 def sha(p):
@@ -23,7 +23,7 @@ def copy(src,dst):
    return shutil.copy2(a,b,**kw)
   return b
  def ignore(root,names):
-  return {n for n in names if n=='.git' or n=='__pycache__' or n.endswith(('.ko','.o','.cmd','.pyc'))}
+  return {n for n in names if n=='.git' or n=='__pycache__' or n in ('Module.symvers','modules.order') or n.endswith(('.ko','.o','.cmd','.pyc','.mod','.mod.c'))}
  # copytree symlinks=True raises on already existing symlinks; handle source symlinks separately.
  dst.mkdir(exist_ok=True,parents=True)
  for root,ds,fs in os.walk(src,followlinks=False):
@@ -87,7 +87,7 @@ def stage(g):
   make(p,['msm_drm' if g=='display' else 'msm_kgsl'],settings,['mm-drivers/msm_ext_display','securemsm-kernel','mmrm-driver'])
  elif g=='secure':
   p=copy('securemsm-kernel','securemsm-kernel')
-  make(p,['qseecom_dlkm','smcinvoke_dlkm','qcedev-mod_dlkm','qce50_dlkm','qcrypto-msm_dlkm','tz_log_dlkm','hdcp_qseecom_dlkm','qrng_dlkm'],['SSG_MODULE_ROOT='+str(p),'CONFIG_ARCH_LAHAINA=y','CONFIG_DISABLE_TEST_MODULES=y','CONFIG_QTI_SMMU_PROXY=n','CONFIG_QSEECOM=m'])
+  make(p,['qseecom_dlkm','smcinvoke_dlkm','qcedev-mod_dlkm','qce50_dlkm','qcrypto-msm_dlkm','hdcp_qseecom_dlkm','qrng_dlkm'],['CONFIG_QTI_TZ_LOG=n','SSG_MODULE_ROOT='+str(p),'CONFIG_ARCH_LAHAINA=y','CONFIG_DISABLE_TEST_MODULES=y','CONFIG_QTI_SMMU_PROXY=n','CONFIG_QSEECOM=m'])
  elif g=='audio':
   p=copy('audio-kernel','audio-kernel');py(V/'bringup/audiokbuild.py',p)
   make(p,['mmhardware_sysfs_dlkm', 'q6_dlkm', 'q6_notifier_dlkm', 'apr_dlkm', 'platform_dlkm', 'mius_iio', 'native_dlkm', 'adsp_loader_dlkm', 'q6_pdr_dlkm', 'pinctrl_lpi_dlkm', 'pinctrl_wcd_dlkm', 'swr_dlkm', 'swr_ctrl_dlkm', 'snd_event_dlkm', 'machine_dlkm', 'wcd_core_dlkm', 'bolero_cdc_dlkm', 'va_macro_dlkm', 'tx_macro_dlkm', 'rx_macro_dlkm', 'wsa_macro_dlkm', 'mbhc_dlkm', 'swr_dmic_legacy_dlkm', 'wcd9xxx_dlkm', 'swr_haptics_dlkm', 'stub_dlkm', 'hdmi_dlkm', 'wsa883x_dlkm', 'wcd937x_dlkm', 'wcd937x_slave_dlkm', 'wcd938x_dlkm', 'wcd938x_slave_dlkm'],['KCFLAGS=-I'+str(W/'mm-drivers/msm_ext_display/include')],['mm-drivers/msm_ext_display'])
@@ -119,7 +119,7 @@ def stage(g):
  elif g=='nfc':
   p=copy('nfc-driver','nfc-driver');make(p,['nxp-nci'],['CONFIG_NXP_NFC_I2C=m'])
  elif g=='camera':
-  p=copy('camera-kernel','camera-kernel');shutil.copy2(p/'Kbuild.renoir',p/'Kbuild')
+  p=copy('camera-kernel','camera-kernel')
   make(p,['camera'],['CAMERA_KERNEL_ROOT='+str(p),'SOC_INCLUDE='+str(K/'include'),'CAM_SYNX_INCLUDE='+str(V/'synx-kernel/msm/synx')],['synx-kernel'])
  elif g=='wlan-platform':
   p=copy('wlan/platform','wlan/platform')
@@ -146,7 +146,9 @@ def main():
  if W in (V,K,O,T,W.parent) or any(x.is_relative_to(W) for x in [V,K,O,T]) or W.is_relative_to(V) or W.is_relative_to(K) or W.is_relative_to(O):fail('VENDOR_OUT must be a separate staging directory')
  for f in ['.config','include/config/kernel.release','include/generated/autoconf.h']+([] if objonly else ['Module.symvers']):
   if not (O/f).is_file() or not (O/f).stat().st_size:fail(f'not built yet: {O/f}')
- if 'CONFIG_MODVERSIONS=y' not in (O/'.config').read_text().splitlines():fail('expected target CONFIG_MODVERSIONS=y')
+ target_config=(O/'.config').read_text().splitlines()
+ if 'CONFIG_ARCH_SHIMA=y' not in target_config:fail('expected Renoir/Shima kernel CONFIG_ARCH_SHIMA=y')
+ if 'CONFIG_MODVERSIONS=y' not in target_config:fail('expected target CONFIG_MODVERSIONS=y')
  release=(O/'include/config/kernel.release').read_text().strip()
  if not release.startswith('7.3.'):fail(f'wrong kernel release {release!r}')
  (W/'logs').mkdir(parents=True,exist_ok=True)

@@ -1,0 +1,12 @@
+# Local Kbuild and Python output (never part of the source tree).
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+Module.symvers
+modules.order
+.tmp_versions/
+__pycache__/
+*.pyc
+*.log

@@ -1,5 +1,5 @@
 # Renoir camera (SM7350 / K9)
-Build the dedicated Shima target, not the donor Kbuild.redwood. From the port root:
+The root Kbuild is the dedicated Shima target. From the port root:
 ```sh
 . build-integration/env.sh
 VENDOR_OUT="$BI/vendor-objtest/staged" modules/bringup/build-renoir73.sh --objects camera
